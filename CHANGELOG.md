@@ -106,6 +106,7 @@
   reserve. Existing operations finish; an unreadable `MemAvailable` fails closed. By **Pedro Gomes
   ([otherview](https://github.com/otherview))**, [pull request
   #139](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/139).
+- `zig/patches/0092-expert-prune-cap.patch` (`TF_DS_T13_EXPERT_PRUNE`, `TF_DS_T13_EXPERT_CAP`, `TF_DS_T15_PLACE_BOUND`; all off unless set; **lossy**): a router-side kernel drops routed experts, so replies change when a switch is set. On a GB10 pair `TF_DS_T13_EXPERT_CAP=12,1` raised code decode from about 99 to 112 tok/s, with the author's quality set at 40 of 40 and exact copy at 15 of 15 (the author's engine line); `10,1` was faster but lost one quality item. By **Lukasz Raczylo ([lukaszraczylo](https://github.com/lukaszraczylo))**, [pull request #108](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/108).
 - `start.sh` warns when `GRAPHS=1` and the pool (`POOL`, else `CONTEXT`) is not a multiple of 4096. A round's context
   bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
   count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with
