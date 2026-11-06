@@ -106,6 +106,7 @@
   reserve. Existing operations finish; an unreadable `MemAvailable` fails closed. By **Pedro Gomes
   ([otherview](https://github.com/otherview))**, [pull request
   #139](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/139).
+- `zig/patches/0094-device-draw.patch` (`TF_DS_T27_DEVICE_DRAW=1`, off unless set): sampled rows are drawn on the device with the host sampler's math, so a round returns tokens instead of the full logits. On a GB10 pair, with 0054 on, sampled code went up 2.4 percent and prose 1.6 percent over it, and the replies were identical at temperatures 0.7 and 1.0 (the author's engine line). The device `exp` and `log` can round differently from libm, so a pick can differ only where two scores lie within that rounding. A NaN in a logit row is not reproduced. By **Lukasz Raczylo ([lukaszraczylo](https://github.com/lukaszraczylo))**, [pull request #110](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/110).
 - `start.sh` warns when `GRAPHS=1` and the pool (`POOL`, else `CONTEXT`) is not a multiple of 4096. A round's context
   bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
   count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with
