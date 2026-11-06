@@ -106,6 +106,7 @@
   reserve. Existing operations finish; an unreadable `MemAvailable` fails closed. By **Pedro Gomes
   ([otherview](https://github.com/otherview))**, [pull request
   #139](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/139).
+- `zig/patches/0093-keyed-draft.patch` (`TF_DS_T26_KEYED_DRAFT=1`, off unless set): the drafter adds the served sampler's keyed Gumbel noise to its logits before each Markov step. On a GB10 pair, sampled decode of prose went up 4.6 percent at temperature 0.7 (74.2 to 77.6 tok/s) and 7.2 percent at 1.0 (73.7 to 79.0), code up 3.2 percent at 0.7 and down 1.1 percent at 1.0 (single runs). Greedy decode is unchanged (the author's engine line). By **Lukasz Raczylo ([lukaszraczylo](https://github.com/lukaszraczylo))**, [pull request #109](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/109).
 - `start.sh` warns when `GRAPHS=1` and the pool (`POOL`, else `CONTEXT`) is not a multiple of 4096. A round's context
   bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
   count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with
