@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+- Runtime pins: the engine image builds on NVIDIA PyTorch `26.10-py3` (digest pinned), Zig `0.17.1` and
+  Pillow `13.0.0`, with `safetensors` pinned at `0.8.0`. The Dockerfile advances each TensorFold checkout's
+  strict `.zig-version` pin from `0.17.0` to `0.17.1` only for the verified release; an explicit
+  `ZIG_VERSION=0.17.0` override keeps the original pin. By **Takle
+  ([christiantakle](https://github.com/christiantakle))**, [pull request
+  #140](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/140).
+- `zig/patches/0060-structured-output.patch` (always on, issue #22): structured output on DeepSeek-V4.1 with drafts on.
+  Rank 0 keeps a reply inside its request's grammar for `response_format` `json_object` and `json_schema`, `guided_json`,
+  `structured_outputs` `json` and `choice`, `guided_choice` and Anthropic `output_config.format`, and a `json_schema` may
+  bound its numbers with `minimum`, `maximum`, `exclusiveMinimum` and `exclusiveMaximum`. Stock answered each of these
+  with HTTP 400. The rules follow xgrammar 0.2.8 (strict mode). A keyword the engine cannot enforce gets HTTP 400 before
+  any header, with its location, and `regex` and EBNF stay HTTP 400. On a pair, replies without a grammar kept their
+  token hashes (`tools/exact.py` IDENTICAL 31/31), and a `json_object` or `json_schema` reply had one token hash
+  drafted, with `"draft": false` and 4 at once. The xgrammar-derived format patterns carry their Apache-2.0
+  notice in `THIRD_PARTY_NOTICES.md`. By **[nuk3s](https://github.com/nuk3s)**, [pull request
+  #85](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/85).
+- `zig/patches/0061-call-gate-first-token.patch` (always on, issue #80): `started` read the first token through the
+  same `feed` it assigned; Zig built the literal at `feed`'s address first, so the tag became `.value` before
+  `readFeed(feed)` ran and the read returned the union's payload, the backend's per-request draw handle. A thinking
+  `required` reply therefore opened with that handle (ids 506, 607, ... 1109 on the pair, past the 1024 ring), while
+  `auto` was clean. Reading the handle into a temporary first fixes it: `required` with thinking on now opens with the
+  drawn token (the id `auto` returns, stable across requests), thinking off still forces the opener (id 30), and a
+  400-token reply has clean reasoning and calls its tool. Host tests in `engine_test.zig`. Supersedes #81/`0060`, which
+  keeps a thinking request off the gate and changes the API's contract. Verified on the pair (image `1fdb193d7a06`).
+  By **[markyu0401](https://github.com/markyu0401)**, [pull request
+  #118](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/118).
+- `zig/patches/0062-failed-capture-forgets-forked-work.patch` (always on): one failed graph capture no longer fails later
+  requests. A stretch that failed inside its capture left `Round.side_out` and `pf_out` set, so each new capture waited
+  on a join event from the dead capture: CUDA refused it (`INVALID_VALUE`, then `CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`,
+  901), and only graphs already captured kept working, until a restart (issue #65). The failed stretch now joins
+  what it forked, ends the capture and clears both flags. The request that hit the failure still fails. Tests: a host
+  test in `round.zig` and `tf-cuda-test capture-fork` on the GPU; not yet run on a pair in this exact form. By
+  **ldenaeyer ([ldenaeyer](https://github.com/ldenaeyer))**, [pull request
+  #119](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/119).
+- `zig/patches/0069-dsv41-cache-usable-without-spill.patch` (always on): with the spill tier off, the prompt cache
+  passed over a stale kept state only when the family supplied `usable`; `dsv41` set it only under `SPILL_GIB`, so a
+  stale longer state shadowed a usable shorter one and the turn prefilled from 0. The family now wires `usable`
+  regardless of tier, and keeping a state the family let go replaces the dead copy instead of refreshing it. Same
+  bits; two `prompt_cache_test` cases. By **pr0b3r7 ([pr0b3r7](https://github.com/pr0b3r7))**, [pull request
+  #134](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/134).
 - `zig/patches/0070-restore-after-drop.patch` (acts with `SPILL_GIB`, no switch): a prompt pass whose kept state
   its own placement gave away for room goes back to the queue once with its disk lookup open and resumes at the
   durable point instead of computing the prompt from 0; a second pass that loses its state the same way prefills
@@ -21,7 +61,7 @@
   bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
   count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with
   `MissingTritonVariant` and later requests with `CudaFailed (901)` (issues #65, #63; 524,288 and 1,048,576 did not).
-  The engine side (ending a failed capture on the side stream too) is still open in #65. Test in
+  The later failures are `0062`'s, above; the prompt itself still fails at such a window. Test in
   `scripts/test_scripts.py`. Reported by **Cristiano Revil ([cristianorevil](https://github.com/cristianorevil))** and
   **XueYun ([xueyuenet](https://github.com/xueyuenet))**, with the window data from **ldenaeyer**.
 - `zig/patches/0059-lane-thread-binds-context.patch` (always on): the lane host's thread makes its CUDA context
