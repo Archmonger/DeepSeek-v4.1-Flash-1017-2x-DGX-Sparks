@@ -2,6 +2,98 @@
 
 ## Unreleased
 
+- Runtime pins: the engine image builds on NVIDIA PyTorch `26.10-py3` (digest pinned), Zig `0.17.1` and
+  Pillow `13.0.0`, with `safetensors` pinned at `0.8.0`. The Dockerfile advances each TensorFold checkout's
+  strict `.zig-version` pin from `0.17.0` to `0.17.1` only for the verified release; an explicit
+  `ZIG_VERSION=0.17.0` override keeps the original pin. By **Takle
+  ([christiantakle](https://github.com/christiantakle))**, [pull request
+  #140](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/140).
+- `zig/patches/0060-structured-output.patch` (always on, issue #22): structured output on DeepSeek-V4.1 with drafts on.
+  Rank 0 keeps a reply inside its request's grammar for `response_format` `json_object` and `json_schema`, `guided_json`,
+  `structured_outputs` `json` and `choice`, `guided_choice` and Anthropic `output_config.format`, and a `json_schema` may
+  bound its numbers with `minimum`, `maximum`, `exclusiveMinimum` and `exclusiveMaximum`. Stock answered each of these
+  with HTTP 400. The rules follow xgrammar 0.2.8 (strict mode). A keyword the engine cannot enforce gets HTTP 400 before
+  any header, with its location, and `regex` and EBNF stay HTTP 400. On a pair, replies without a grammar kept their
+  token hashes (`tools/exact.py` IDENTICAL 31/31), and a `json_object` or `json_schema` reply had one token hash
+  drafted, with `"draft": false` and 4 at once. The xgrammar-derived format patterns carry their Apache-2.0
+  notice in `THIRD_PARTY_NOTICES.md`. By **[nuk3s](https://github.com/nuk3s)**, [pull request
+  #85](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/85).
+- `zig/patches/0061-call-gate-first-token.patch` (always on, issue #80): `started` read the first token through the
+  same `feed` it assigned; Zig built the literal at `feed`'s address first, so the tag became `.value` before
+  `readFeed(feed)` ran and the read returned the union's payload, the backend's per-request draw handle. A thinking
+  `required` reply therefore opened with that handle (ids 506, 607, ... 1109 on the pair, past the 1024 ring), while
+  `auto` was clean. Reading the handle into a temporary first fixes it: `required` with thinking on now opens with the
+  drawn token (the id `auto` returns, stable across requests), thinking off still forces the opener (id 30), and a
+  400-token reply has clean reasoning and calls its tool. Host tests in `engine_test.zig`. Supersedes #81/`0060`, which
+  keeps a thinking request off the gate and changes the API's contract. Verified on the pair (image `1fdb193d7a06`).
+  By **[markyu0401](https://github.com/markyu0401)**, [pull request
+  #118](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/118).
+- `zig/patches/0062-failed-capture-forgets-forked-work.patch` (always on): one failed graph capture no longer fails later
+  requests. A stretch that failed inside its capture left `Round.side_out` and `pf_out` set, so each new capture waited
+  on a join event from the dead capture: CUDA refused it (`INVALID_VALUE`, then `CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`,
+  901), and only graphs already captured kept working, until a restart (issue #65). The failed stretch now joins
+  what it forked, ends the capture and clears both flags. The request that hit the failure still fails. Tests: a host
+  test in `round.zig` and `tf-cuda-test capture-fork` on the GPU; not yet run on a pair in this exact form. By
+  **ldenaeyer ([ldenaeyer](https://github.com/ldenaeyer))**, [pull request
+  #119](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/119).
+- `zig/patches/0069-dsv41-cache-usable-without-spill.patch` (always on): with the spill tier off, the prompt cache
+  passed over a stale kept state only when the family supplied `usable`; `dsv41` set it only under `SPILL_GIB`, so a
+  stale longer state shadowed a usable shorter one and the turn prefilled from 0. The family now wires `usable`
+  regardless of tier, and keeping a state the family let go replaces the dead copy instead of refreshing it. Same
+  bits; two `prompt_cache_test` cases. By **pr0b3r7 ([pr0b3r7](https://github.com/pr0b3r7))**, [pull request
+  #134](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/134).
+- `zig/patches/0070-restore-after-drop.patch` (acts with `SPILL_GIB`, no switch): a prompt pass whose kept state
+  its own placement gave away for room goes back to the queue once with its disk lookup open and resumes at the
+  durable point instead of computing the prompt from 0; a second pass that loses its state the same way prefills
+  as before, so a store that cannot serve the point does not loop. Counter `restores_after_drop`. Replies
+  unchanged: the pass computes the same state, from the point instead of from 0.
+- `zig/patches/0071-durable-lookup-reasons.patch` (always on): `/metrics` adds `prompt_cache_disk_queries` and
+  the four `prompt_cache_disk_rejected_*` counters, the gate that refused a durable point in `pointFits` order,
+  from one copy of the gates (`pointReject`). A lookup that found a point and refused it was indistinguishable
+  from one that found nothing (1,233 compatible misses on 2026-11-08). No behaviour change.
+- `zig/patches/0072-restore-after-drop-test.patch` (tests): host tests for `0070` in `lane_host_robust_test.zig`:
+  a pass whose kept state the placement gave away resumes its point, and one that loses it again prefills after
+  one ask, never in a loop. The fake tier gains `drop_kept`. By **Nguyen Phan
+  ([NguyenPhan2810](https://github.com/NguyenPhan2810))**, [pull request
+  #136](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/136).
+- `zig/patches/0073-kv-pool-rows.patch` (always on, with `KV_SHARD=0`): the replicated pool's occupancy is
+  published (`kv_pool_rows`, `kv_pool_live`, `kv_pool_kept`, `kv_pool_free`, `kv_pool_streams`). With KV
+  sharding off, every rank holds the whole pool and the shard's per-part counters had nothing to report: the
+  common case had no occupancy numbers at all.
+- `zig/patches/0074-prefill-progress.patch`, `0075-prefill-chunk.patch` (always on): `/metrics` adds
+  `prompt_tokens_computed_total`, `prefill_streams`, `prefill_age_ms`, `prompt_chunk_tokens` and
+  `prompt_chunk_ns`: a scrape's delta is the live pass speed, and the last chunk's own duration is the
+  instantaneous prefill speed (the total only gives the pass average).
+- `zig/patches/0076-kept-groups.patch`, `0077-keep-refresh.patch` (always on): `/metrics` adds `stream_group` and
+  `kv_kept_group`, each live stream's conversation and the rows one conversation's kept states still hold, most
+  recently used first; the kept states are republished at each keep so the last one is visible before the engine
+  goes idle.
+- `zig/patches/0078-decode-round.patch` (always on): `/metrics` adds `decode_round_tokens` and `decode_round_ns`,
+  one token a stream plus the drafts MTP accepted and the round's own duration.
+- `zig/patches/0079-pool-group-rows.patch` (always on): a conversation's kept rows come from the pool, not from
+  the prompt-cache entries: an entry is "kept" even when its rows went to the spill tier and its `at` is a
+  length, not a row count, so summing entries named 4.2M rows of a 3.15M pool (2026-11-03). The groups can no
+  longer overstate the pool's kept total.
+- `zig/patches/0080-server-snap-tag.patch` (always on): `Snaps.tag` tells the pool which conversation a kept
+  state belongs to.
+- `zig/patches/0081-pool-kept-minus-live.patch` (always on): a conversation's kept rows are the pool's spans
+  minus the live extents, exactly. Skipping a state that clashed with a live stream at all moved occupancy with
+  traffic: 761,856 kept with nothing live, 583,680 with one stream, on the same rows (2026-11-04).
+- `zig/patches/0082-prefill-progress-pct.patch`, `0083-stream-prefill.patch` (always on): `/metrics` adds
+  `prompt_prefill_done_tokens`, `prompt_prefill_total_tokens`, `prompt_stream_done_tokens` and
+  `prompt_stream_total_tokens`, how far the filling pass stands (resumed prefix included) and which stream it
+  belongs to.
+- `zig/patches/0084-snapshot.patch` (always on): `GET /snapshot` returns one document with one timestamp and a
+  `schema_version`: the session spine (`streams[]`, a stable `slot` per request, the request's own facts), why
+  requests wait (counted where each hold is decided), the prompt-cache memory tier, the store's conversations,
+  and the pool's kept rows by conversation. The existing `/metrics` families stay; `/snapshot` is additive,
+  so a new card fact is consumer-side work.
+- `zig/patches/0085-submit-slot-under-lock.patch` (always on): `submitFn` reads a request's slot under the lock;
+  the unguarded read could walk a buffer a concurrent append's reallocation had freed — the segfault at
+  `lane_host.zig:433` on 2026-11-03, 11-04, 11-06, 11-07 (twice) and 11-09, each a whole-engine restart. By
+  **Nguyen Phan ([NguyenPhan2810](https://github.com/NguyenPhan2810))**, [pull request
+  #137](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/137).
+
 - `zig/patches/0086-long-loop-guard.patch` (`LOOP_GUARD`, default off): ports the long verbatim reasoning-loop
   detector from ashhart/TensorFold `e9ba70f` and the allocation-safety follow-up `0ce409c`, adapted to the pinned
   TP2 stream lifecycle. `LOOP_GUARD=1` (or `start.sh --loop-guard`) reserves a stop for a long verbatim cycle;
@@ -12,7 +104,7 @@
   bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
   count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with
   `MissingTritonVariant` and later requests with `CudaFailed (901)` (issues #65, #63; 524,288 and 1,048,576 did not).
-  The engine side (ending a failed capture on the side stream too) is still open in #65. Test in
+  The later failures are `0062`'s, above; the prompt itself still fails at such a window. Test in
   `scripts/test_scripts.py`. Reported by **Cristiano Revil ([cristianorevil](https://github.com/cristianorevil))** and
   **XueYun ([xueyuenet](https://github.com/xueyuenet))**, with the window data from **ldenaeyer**.
 - `zig/patches/0059-lane-thread-binds-context.patch` (always on): the lane host's thread makes its CUDA context
