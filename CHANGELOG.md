@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Runtime pins: the engine image builds on NVIDIA PyTorch `26.10-py3` (digest pinned), Zig `0.17.1` and
+  Pillow `13.0.0`, with `safetensors` pinned at `0.8.0`. The Dockerfile advances each TensorFold checkout's
+  strict `.zig-version` pin from `0.17.0` to `0.17.1` only for the verified release; an explicit
+  `ZIG_VERSION=0.17.0` override keeps the original pin. By **Takle
+  ([christiantakle](https://github.com/christiantakle))**, [pull request
+  #140](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/140).
 - `zig/patches/0060-structured-output.patch` (always on, issue #22): structured output on DeepSeek-V4.1 with drafts on.
   Rank 0 keeps a reply inside its request's grammar for `response_format` `json_object` and `json_schema`, `guided_json`,
   `structured_outputs` `json` and `choice`, `guided_choice` and Anthropic `output_config.format`, and a `json_schema` may
