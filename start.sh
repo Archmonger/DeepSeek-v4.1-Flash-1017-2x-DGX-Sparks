@@ -98,6 +98,8 @@ SERVE=(tensorfold-native serve "$(served_in_container)" --backend cuda --host "$
 if [[ "$THINKING" == 1 ]]; then SERVE+=(--thinking); else SERVE+=(--no-thinking); fi
 [[ -z "$REASONING_EFFORT" ]] || SERVE+=(--reasoning-effort "$REASONING_EFFORT")
 [[ -z "$THINKING_BUDGET" ]] || SERVE+=(--thinking-budget "$THINKING_BUDGET")
+[[ "$LOOP_GUARD" =~ ^[01]$ ]] || die "LOOP_GUARD is 0 or 1, not $LOOP_GUARD"
+[[ "$LOOP_GUARD" != 1 ]] || SERVE+=(--loop-guard)
 [[ "$DROP_REASONING_HISTORY" != 1 ]] || SERVE+=(--drop-reasoning-history)
 # drafts off on rank 0 as on rank 1 (a follower without the drafter refuses a drafted round)
 [[ "$DRAFTS" == 1 ]] || SERVE+=(--no-drafts)
@@ -286,13 +288,13 @@ FOLLOW="--pool ${POOL:-$CONTEXT} --streams $PARALLEL --drafts $DRAFTS --graphs $
 [[ "$GRAPHS" == 0 ]] || FOLLOW+=" --graph-cap $GRAPH_CAP"
 # A round's context bucket is the next power of two of its depth, capped at the pool (round.zig bucketFor). A pool off
 # the 4,096 grid makes the capped bucket's indexer tile count one the kit captured no _index_score variant for: a prompt
-# past the largest power of two below the pool fails with MissingTritonVariant, and later requests with CudaFailed (901)
-# until a restart (issues #65 and #63: 400,000 and 500,000 failed, 524,288 and 1,048,576 did not).
+# past the largest power of two below the pool fails with MissingTritonVariant (issues #65 and #63: 400,000 and 500,000
+# failed, 524,288 and 1,048,576 did not).
 _cap=${POOL:-$CONTEXT}
 if [[ "$GRAPHS" == 1 ]] && (( _cap % 4096 != 0 )); then
   _p2=1024; while (( _p2 * 2 < _cap )); do _p2=$(( _p2 * 2 )); done
   _what="CONTEXT=$CONTEXT"; [[ -z "${POOL:-}" ]] || _what="POOL=$POOL"
-  warn "the pool ($_what) is not a multiple of 4096: with GRAPHS=1 a prompt past $_p2 positions can fail with MissingTritonVariant and leave later requests failing with CudaFailed (901) until a restart (issues #65, #63). Use a power of two (524288, 1048576) or a multiple of 4096"
+  warn "the pool ($_what) is not a multiple of 4096: with GRAPHS=1 a prompt past $_p2 positions can fail with MissingTritonVariant (issues #65, #63). Use a power of two (524288, 1048576) or a multiple of 4096"
 fi
 unset _cap _p2 _what
 [[ -z "$ROUND_ROWS" ]] || FOLLOW+=" --round-rows $ROUND_ROWS"

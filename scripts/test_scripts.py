@@ -319,6 +319,20 @@ detect_links() {
     def prepared(self):
         return (self.sim / "events").exists()
 
+    def test_loop_guard_is_opt_in_and_retains_history_policy(self):
+        for enabled in ("0", "1"):
+            with self.subTest(enabled=enabled):
+                code, out = self.run_script(["start.sh", "restart"], {"LOOP_GUARD": enabled, "DROP_REASONING_HISTORY": "0"})
+                self.assertEqual(code, 0, out)
+                log = (self.sim / "docker.log").read_text()
+                head = [line for line in log.splitlines() if line.startswith("head docker run -d ")][-1]
+                self.assertEqual("--loop-guard" in head.split(), enabled == "1")
+                self.assertNotIn("--drop-reasoning-history", head)
+                self.assertNotIn("--loop-guard-stop", head)
+        code, out = self.run_script(["start.sh"], {"LOOP_GUARD": "bad"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("LOOP_GUARD is 0 or 1", out)
+
     def test_restart_starts_every_rank(self):
         for h in ["head", "w1"]:
             self.containers(h, NAME)
@@ -329,7 +343,7 @@ detect_links() {
 
     def test_graphs_with_a_pool_off_the_4096_grid_warns(self):
         # issues #65 and #63: a round's context bucket is capped at the pool, so a pool off the 4,096 grid gives the
-        # indexer's _index_score a tile count the kit has no captured variant for (MissingTritonVariant, then 901)
+        # indexer's _index_score a tile count the kit has no captured variant for (MissingTritonVariant)
         for context, warned in [("400000", True), ("500000", True), ("524288", False), ("262144", False)]:
             with self.subTest(context=context):
                 code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "CONTEXT": context})
