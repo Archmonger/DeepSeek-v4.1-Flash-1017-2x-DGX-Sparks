@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- `zig/patches/0090-step-ahead.patch` and `STEP_AHEAD` (off by default): when a reply ends and nothing else runs or waits,
+  rank 0 reads the reply ahead while the client runs its tools, so an agent's next request resumes past its own previous
+  reply. #66's patch rebased onto `fbbc971` and `0001`-`0038`, with the review fixes from #66 (a finished job leaves
+  `admitted` before it is freed, also with the switch off; a pass counts waiting requests and never parks), and off while
+  `TF_FILL_CHUNKS` is set. Supersedes #66.
 
 - Runtime pins: the engine image builds on NVIDIA PyTorch `26.10-py3` (digest pinned), Zig `0.17.1` and
   Pillow `13.0.0`, with `safetensors` pinned at `0.8.0`. The Dockerfile advances each TensorFold checkout's
