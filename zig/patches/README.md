@@ -80,6 +80,9 @@ them there the same way.
 | `0083-stream-prefill.patch` | none (always on) | **on** | `prompt_stream_done_tokens` and `prompt_stream_total_tokens`, aligned with `streams`/`stream_groups`, so a card can name the session whose prompt is filling; only one pass fills at a time, so at most one entry is non-zero |
 | `0084-snapshot.patch` | none (always on) | **on** | `GET /snapshot`: one document with one timestamp and a `schema_version` — `streams[]` with a `slot` that is stable for the request's life (a series can never switch conversation between scrapes) and the request's own facts, why requests wait counted where each hold is decided (the single "waiting" number hid six, and ContextFull preemptions were published as a hard zero), the prompt cache's memory tier, the store's conversations, and the pool's kept rows by conversation. `/metrics` keeps its existing families, including the session-level gauges it already published, so dashboards and vLLM-compatible scrapers do not break; `/snapshot` is additive, and a new card fact is consumer-side work |
 | `0085-submit-slot-under-lock.patch` | none (always on) | **on** | `submitFn` reads a request's slot under the lock: `freeSlot` walks the admitted and queued lists, and the unguarded read could walk a buffer a concurrent append's reallocation had freed — the segfault at `lane_host.zig:433` on 2026-11-03, 11-04, 11-06, 11-07 (twice) and 11-09, each a whole-engine restart |
+| `0091-prefill-slice.patch` | `TF_DS_PREFILL_SLICE=n` (1..40, rank 0); needs `TF_DS_PREFILL_INTERLEAVE_MS` | off | a prompt chunk runs in slices of n layers, and the host runs one decode round between two slices through `Stream.between`, so a decoding stream no longer freezes for a whole chunk beside a long prompt. Unset or 0: whole chunks, the engine unchanged. Pieces mode, `TF_DS_KV_SHARD` and image prompts also run whole chunks. Rank 1 follows a new `fill_slice` frame (kind 13) |
+| `0092-expert-prune-cap.patch` | `TF_DS_T13_EXPERT_PRUNE=top_p,min_k`, `TF_DS_T13_EXPERT_CAP=n,min`, `TF_DS_T15_PLACE_BOUND=1` (both ranks) | off (all three unset) | **lossy, opt-in.** PRUNE drops a row's routed experts past a cumulative-probability threshold and renormalises. CAP keeps the n heaviest distinct experts of a decode window and each row keeps its `min` heaviest picks. PLACE_BOUND shrinks the experts grids to the capped window's places. The ranks compare a rule fingerprint at open. A malformed value of either switch, or a cap without the prune, refuses to start. Unset: routing, launches and arena layout unchanged |
+| `0093-keyed-draft.patch` | `TF_DS_T26_KEYED_DRAFT=1` (both ranks) | off | the drafter adds the sampler's keyed Gumbel draw (seed, draft position, token column) to its logits before each Markov step, so a sampled stream's drafts match the target's draws more often. Rank 0 sends each stream's seed and temperature to rank 1 in a new frame kind (14). The ranks compare the switch at start and refuse to run on a mismatch. Unset: no kernel loaded, no frame change, bit-identical. Greedy streams run the old launches |
 | `0094-device-draw.patch` | `TF_DS_T27_DEVICE_DRAW=1` (both ranks) | off | a decode round with sampled streams draws every row's token on the device (radix select of the top_k candidates, then score, top_p and min_p in double with the host's pairwise sum) and returns R tokens instead of copying the logits to the host. A round takes the device path only when every sampled row has top_k from 1 to 56. With the switch on, a pick can differ from the host draw where two scores lie within the device `exp` and `log` rounding. Unset: the host draw, as before |
 
 
@@ -139,3 +142,34 @@ prunes unpinned expired points. This is not a background deletion timer, a
 secure-erasure feature or a guarantee against host OOM. Creation age persists
 across restarts. No cache-format change is introduced. The same values reach
 both ranks. See `docs/spill-protections.md` for validation scope.
+
+## Optional picture resume metrics
+
+`0088-picture-resume-metrics.patch` publishes four low-overhead counters for
+`0043`: vision tower runs, pictures skipped because a resumed kept state already
+holds them, pictures still needed after the resume point, and picture rows
+installed and sent. The lane thread updates plain counters and the existing
+status snapshot publishes them; there are no clock reads, GPU synchronizations,
+allocations, or picture-data copies.
+
+## Optional streamed single-call DSML replies
+
+`0089-stream-single-call-heartbeat.patch` streams the first DSML call when
+`parallel_tool_calls: false` while still returning at most one call. The final
+parser remains authoritative for the closing brace, and explicit internal close
+metadata keeps an argument fragment such as `}` from being mistaken for it.
+Legacy XML calls remain held until the reply ends. OpenAI chat keep-alives use a
+standard empty `chat.completion.chunk`; Responses keeps its SSE comment and
+Messages its native ping, all from the existing silence clock.
+
+## Optional step-ahead prompt pass
+
+`0090-step-ahead.patch` (`STEP_AHEAD=1`, rank 0 only, off by default) reads a
+finished reply ahead while the client runs its tools: a background prompt pass of
+prompt + reply, cut at its last 2,048-row chunk end before the window and kept
+there. An agent's next request resumes past its own previous reply instead of
+reading it again. Up to the kept point the pass is that request's own cold pass,
+so replies keep their bits. A queued pass yields to any arrival; a running one is
+cancelled by an arrival it is not the prefix of. It never runs beside another
+stream and never parks on a disk restore; it stays off while `TF_FILL_CHUNKS` is
+set. With the switch off, a finished job leaves `admitted` before it is freed.
