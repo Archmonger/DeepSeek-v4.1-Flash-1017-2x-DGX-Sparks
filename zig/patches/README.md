@@ -131,6 +131,16 @@ and `SPILL_MEM_FLOOR_GIB` (host `MemAvailable` floor) with spill enabled. Both
 default to zero, preserving current retention and admission. Example: set
 `SPILL_TTL_H=24` and `SPILL_MEM_FLOOR_GIB=3.5` alongside `SPILL_GIB`.
 
+## Optional streamed single-call DSML replies
+
+`0089-stream-single-call-heartbeat.patch` streams the first DSML call when
+`parallel_tool_calls: false` while still returning at most one call. The final
+parser remains authoritative for the closing brace, and explicit internal close
+metadata keeps an argument fragment such as `}` from being mistaken for it.
+Legacy XML calls remain held until the reply ends. OpenAI chat keep-alives use a
+standard empty `chat.completion.chunk`; Responses keeps its SSE comment and
+Messages its native ping, all from the existing silence clock.
+
 The memory check includes the configured staging reserve, refuses new writes,
 lookups and reads when memory is insufficient or unknown, and allows admitted
 operations to finish. Expired points are excluded from lookup/read; cache access
