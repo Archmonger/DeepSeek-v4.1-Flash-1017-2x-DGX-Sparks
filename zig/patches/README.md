@@ -173,3 +173,5 @@ so replies keep their bits. A queued pass yields to any arrival; a running one i
 cancelled by an arrival it is not the prefix of. It never runs beside another
 stream and never parks on a disk restore; it stays off while `TF_FILL_CHUNKS` is
 set. With the switch off, a finished job leaves `admitted` before it is freed.
+| `0097-short-request-lanes.patch` | `TF_DS_SHORT_RESERVE_LANES`, `TF_DS_SHORT_MAX_TOKENS` (both ranks) | off (0) | **opt-in.** Reserves lanes for short requests (latched at admission) so long requests cannot monopolize every lane; a request refused for pool room (`ContextFull`) is marked `pool_blocked`, and a short request behind it is admitted out of order without waiting for `full_retry`. Measured 58.38 s -> 5.53 s short-request TTFT P95 with 2 of 8 lanes reserved; long-request P95 TTFT rises when long concurrency exceeds `lanes - reserve` |
+
