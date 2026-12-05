@@ -1,7 +1,33 @@
 # Changelog
 
 ## Unreleased
+- `zig/patches/0093-keyed-draft.patch` (`TF_DS_T26_KEYED_DRAFT=1`, off unless set): the drafter adds the served sampler's keyed Gumbel noise to its logits before each Markov step. On a GB10 pair, sampled decode of prose went up 4.6 percent at temperature 0.7 (74.2 to 77.6 tok/s) and 7.2 percent at 1.0 (73.7 to 79.0), code up 3.2 percent at 0.7 and down 1.1 percent at 1.0 (single runs). Greedy decode is unchanged (the author's engine line). By **Lukasz Raczylo ([lukaszraczylo](https://github.com/lukaszraczylo))**, [pull request #109](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/109).
+- `zig/patches/0092-expert-prune-cap.patch` (`TF_DS_T13_EXPERT_PRUNE`, `TF_DS_T13_EXPERT_CAP`, `TF_DS_T15_PLACE_BOUND`; all off unless set; **lossy**): a router-side kernel drops routed experts, so replies change when a switch is set. On a GB10 pair `TF_DS_T13_EXPERT_CAP=12,1` raised code decode from about 99 to 112 tok/s, with the author's quality set at 40 of 40 and exact copy at 15 of 15 (the author's engine line); `10,1` was faster but lost one quality item. By **Lukasz Raczylo ([lukaszraczylo](https://github.com/lukaszraczylo))**, [pull request #108](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/108).
+- `zig/patches/0091-prefill-slice.patch` (`TF_DS_PREFILL_SLICE=n`, off unless set; needs `TF_DS_PREFILL_INTERLEAVE_MS`): a prompt chunk runs in slices of n layers with one decode round between two slices. On a GB10 pair with n=5, the longest freeze of a decoding stream beside a 5418-token prompt fell from 1.29 to 0.46 s, at a cost of about 248 ms per chunk on the prompt's own first token (21 percent on the long prompt under load). It is a fairness change, not a throughput one: the stalled time is unchanged and spread over more, shorter gaps (the author's engine line). By **Lukasz Raczylo ([lukaszraczylo](https://github.com/lukaszraczylo))**, [pull request #107](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/107).
+- `zig/patches/0090-step-ahead.patch` and `STEP_AHEAD` (off by default): when a reply ends and nothing else runs or waits,
+  rank 0 reads the reply ahead while the client runs its tools, so an agent's next request resumes past its own previous
+  reply. #66's patch rebased onto `fbbc971` and `0001`-`0038`, with the review fixes from #66 (a finished job leaves
+  `admitted` before it is freed, also with the switch off; a pass counts waiting requests and never parks), and off while
+  `TF_FILL_CHUNKS` is set. Supersedes #66.
 
+- `zig/patches/0089-stream-single-call-heartbeat.patch` (none, always on): streams the first DSML call when
+  `parallel_tool_calls: false` while still returning at most one call. The final parser stays authoritative for the
+  closing brace, and explicit internal close metadata keeps an argument fragment such as `}` from being mistaken for
+  it. Legacy XML calls remain held until the reply ends; OpenAI chat keep-alives use a standard empty
+  `chat.completion.chunk`, Responses keeps its SSE comment and Messages its native ping, all from the existing silence
+  clock. By **tianxu.zhang ([HelloTianxu](https://github.com/HelloTianxu))**, [pull request
+  #133](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/133).
+- `zig/patches/0088-picture-resume-metrics.patch` (none, always on for vision checkpoints): publishes four
+  low-overhead counters for `0043` through the existing status snapshot: vision tower runs, pictures skipped because a
+  resumed kept state already holds them, pictures still needed after the resume point, and picture rows installed and
+  sent. Text-only families publish none, and the counters add no clock reads, GPU synchronizations, allocations or
+  picture-data copies. By **tianxu.zhang ([HelloTianxu](https://github.com/HelloTianxu))**, [pull request
+  #132](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/132).
+- Native image builds are staged: a compiler stage adds the checksum-verified Zig archive, the engine and inputs builders keep checkouts, patches and Zig caches out of the serving image, and the runtime stage copies only the complete `/opt/tensorfold` install tree from the same pinned NVIDIA base. BuildKit cache mounts retain compiler work across source and patch rebuilds; the engine and inputs builds remain sequential. The runtime image keeps NVIDIA's entrypoint, environment and the pinned Python dependencies. By **Takle
+  ([christiantakle](https://github.com/christiantakle))**, [pull request
+  #141](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/141).
+- ABLIT preparation validates the pinned EAQ v1.1 graft before generating a rank cache: `scripts/ablit_validate.py` checks the overlay keys, shapes, dtypes and untouched tensor bytes (including mixed BF16 and MTP tensors), and the prepared state now includes the validator hash so older checkpoints are revalidated. The pinned v1.1 checkpoint and Keys overlay revisions are accepted; other revisions fail closed. By **tianxu.zhang ([HelloTianxu](https://github.com/HelloTianxu))**, [pull request
+  #130](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/130).
 - Runtime pins: the engine image builds on NVIDIA PyTorch `26.10-py3` (digest pinned), Zig `0.17.1` and
   Pillow `13.0.0`, with `safetensors` pinned at `0.8.0`. The Dockerfile advances each TensorFold checkout's
   strict `.zig-version` pin from `0.17.0` to `0.17.1` only for the verified release; an explicit
@@ -106,7 +132,6 @@
   reserve. Existing operations finish; an unreadable `MemAvailable` fails closed. By **Pedro Gomes
   ([otherview](https://github.com/otherview))**, [pull request
   #139](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/139).
-- `zig/patches/0093-keyed-draft.patch` (`TF_DS_T26_KEYED_DRAFT=1`, off unless set): the drafter adds the served sampler's keyed Gumbel noise to its logits before each Markov step. On a GB10 pair, sampled decode of prose went up 4.6 percent at temperature 0.7 (74.2 to 77.6 tok/s) and 7.2 percent at 1.0 (73.7 to 79.0), code up 3.2 percent at 0.7 and down 1.1 percent at 1.0 (single runs). Greedy decode is unchanged (the author's engine line). By **Lukasz Raczylo ([lukaszraczylo](https://github.com/lukaszraczylo))**, [pull request #109](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/109).
 - `start.sh` warns when `GRAPHS=1` and the pool (`POOL`, else `CONTEXT`) is not a multiple of 4096. A round's context
   bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
   count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with
