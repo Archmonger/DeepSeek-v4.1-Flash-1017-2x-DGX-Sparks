@@ -173,3 +173,5 @@ so replies keep their bits. A queued pass yields to any arrival; a running one i
 cancelled by an arrival it is not the prefix of. It never runs beside another
 stream and never parks on a disk restore; it stays off while `TF_FILL_CHUNKS` is
 set. With the switch off, a finished job leaves `admitted` before it is freed.
+| `0096-long-session-cache.patch` | none | always on | **fix.** A long session whose kept prefix and full request copy cannot both fit grows the kept state in place instead of failing: it guards idle tail victims, never overwrites a live stream or an in-flight restore, and still copies when a disjoint copy fits (shared-prefix forks keep their later marks). Regenerate the placement claim with `tools/claims/0096-growth-exact.py` (`tools/test_growth_exact.py`) |
+
