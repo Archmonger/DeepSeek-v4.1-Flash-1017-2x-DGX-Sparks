@@ -150,3 +150,22 @@ prunes unpinned expired points. This is not a background deletion timer, a
 secure-erasure feature or a guarantee against host OOM. Creation age persists
 across restarts. No cache-format change is introduced. The same values reach
 both ranks. See `docs/spill-protections.md` for validation scope.
+
+## Optional picture resume metrics
+
+`0088-picture-resume-metrics.patch` publishes four low-overhead counters for
+`0043`: vision tower runs, pictures skipped because a resumed kept state already
+holds them, pictures still needed after the resume point, and picture rows
+installed and sent. The lane thread updates plain counters and the existing
+status snapshot publishes them; there are no clock reads, GPU synchronizations,
+allocations, or picture-data copies.
+
+## Optional streamed single-call DSML replies
+
+`0089-stream-single-call-heartbeat.patch` streams the first DSML call when
+`parallel_tool_calls: false` while still returning at most one call. The final
+parser remains authoritative for the closing brace, and explicit internal close
+metadata keeps an argument fragment such as `}` from being mistaken for it.
+Legacy XML calls remain held until the reply ends. OpenAI chat keep-alives use a
+standard empty `chat.completion.chunk`; Responses keeps its SSE comment and
+Messages its native ping, all from the existing silence clock.
