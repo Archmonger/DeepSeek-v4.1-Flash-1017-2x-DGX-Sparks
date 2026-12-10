@@ -36,6 +36,12 @@ What was checked on a pair of Sparks, and how it was measured. The headline deco
   0.5, 0.9; 400K took 158 s to the first token); prefill 8K/32K/128K 2,554/3,273/3,010 tok/s (off 2,564/3,294/3,061); `tools/yarn_eval.py`
   123/130 against 121/130 off (multi-key retrieval 80/80 both, variable tracking 4/10 against 2/10, short answers 39/40 both). Decode
   with the default reserve (56.3 tok/s) is not comparable: the replies differ, and with them how many drafted tokens are accepted.
+  At `CONTEXT=1048576` (same image, `TF_DS_LOOP` off): needles at 957,866 tokens are 3/3 both ways (depths 0.1, 0.5, 0.9; 364-480 s to
+  the first token either way; such a prompt takes factor 16 with the switch on too). `tools/yarn_grow.py`, a conversation that grows
+  from 439,415 tokens (factor 8 with the switch on) to 938,742 (factor 16), retrieves both needles both ways; its second turn resumes
+  438,272 cached tokens and takes 279.7 s off, but runs whole and takes 463.1 s on: crossing a factor boundary costs one prefill of the
+  conversation so far (183 s here; the first turn's own time). That is the most re-rotating kept keys to the new factor could save,
+  once per boundary crossed (~49K, ~115K, ~246K, ~508K prompt tokens with the default reserve).
 
 ## Measurements
 
