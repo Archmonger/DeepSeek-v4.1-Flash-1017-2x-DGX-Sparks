@@ -1,4 +1,4 @@
-From 6bea65fe470b3aae44054788727b74e7a3cabb2d Mon Sep 17 00:00:00 2001
+From 5c91fbcebd65d2f1e181d0e0e8f2bef80c2ca5b1 Mon Sep 17 00:00:00 2001
 From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 11:30:22 -0800
 Subject: [PATCH] dsv41: a prompt pass its client left keeps the state it
@@ -31,7 +31,7 @@ TF_DS_KEEP_CANCELLED=0 restores the previous behavior (unset or 1: on).
  3 files changed, 77 insertions(+), 1 deletion(-)
 
 diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
-index 720095043..6060c8c7e 100644
+index 91aad696f..2da805ab3 100644
 --- a/zig/src/core/lane_host.zig
 +++ b/zig/src/core/lane_host.zig
 @@ -318,6 +318,14 @@ pub const LaneHost = struct {
@@ -50,7 +50,7 @@ index 720095043..6060c8c7e 100644
              if (!cacheable(r)) return;
              const pics = r.images.len > 0; // (the tier records each picture's identity and the prompt's model ids)
 diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
-index 6a6a77705..2bd8a963d 100644
+index 0f18c1740..60a0f13e0 100644
 --- a/zig/src/families/dsv41/lanes.zig
 +++ b/zig/src/families/dsv41/lanes.zig
 @@ -233,6 +233,15 @@ fn cutAtKeep(marks: []const u32, last_end: usize, replay: usize, len: usize, sta
@@ -69,7 +69,7 @@ index 6a6a77705..2bd8a963d 100644
  test "cutAtKeep ends a long pass at the resume point it keeps" {
      const r = model.resume_rows;
      const c = model.chunk_rows;
-@@ -551,6 +560,9 @@ pub const Lanes = struct {
+@@ -567,6 +576,9 @@ pub const Lanes = struct {
      // bits at any: a pass ends on the resume grid either way
      pass_rows: usize = model.chunk_rows,
      pass_from: usize = pass_from_default,
@@ -79,7 +79,7 @@ index 6a6a77705..2bd8a963d 100644
      spill: ?*SpillTier = null, // --spill-dir/--spill-gib: the spill tier (native.zig opens it; null: off, nothing changes)
      kv: ?*kv_lanes.Kv = null, // TF_DS_KV_SHARD: the parts' planner (startKv, at open; null: the switch off)
      kv_stats: lanes.kv_parts.Stats = .{}, // the last parts' stats kvPartsFn built (the engine loop reads them every
-@@ -1029,7 +1041,11 @@ pub const Lanes = struct {
+@@ -1048,7 +1060,11 @@ pub const Lanes = struct {
          while (f.start < f.len and (ran < chunks or !s.shares())) : (ran += 1) {
              const start = f.start;
              const len = f.len;
@@ -92,7 +92,7 @@ index 6a6a77705..2bd8a963d 100644
              const n = cutAtKeep(s.reuse.marks, f.last_end, f.replay, len, start, @min(self.passCap(start), len - start));
              m.next_rows = self.passCap(start + n);
              // TF_DS_KV_SHARD pins the twins for the whole chunk: it runs whole
-@@ -2752,6 +2768,55 @@ test "a prompt that needs picture rows does not cut in between another pass's pi
+@@ -2992,6 +3008,55 @@ test "a prompt that needs picture rows does not cut in between another pass's pi
      try std.testing.expect(ln.paused == null and ln.fill.?.s == &long);
  }
  
@@ -149,11 +149,11 @@ index 6a6a77705..2bd8a963d 100644
      const c = model.chunk_rows;
      var m: Model = undefined;
 diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
-index e3f5e9f7e..e8bb58e92 100644
+index d68050c26..35c9520c0 100644
 --- a/zig/src/families/dsv41/native.zig
 +++ b/zig/src/families/dsv41/native.zig
-@@ -290,6 +290,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
-     st.lanes.no_copies = if (getenv("TF_DS_NO_COPIES")) |v| !std.mem.eql(u8, v, "0") else false;
+@@ -295,6 +295,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     if (getenv("TF_DS_EVICT_ORDER")) |v| st.lanes.evict_order = std.meta.stringToEnum(lanes_mod.EvictOrder, std.mem.trim(u8, v, " ")) orelse return error.BadEvictOrder;
      if (getenv("TF_DS_PASS_ROWS")) |t| st.lanes.pass_rows = try passRows(t);
      if (getenv("TF_DS_PASS_FROM")) |t| st.lanes.pass_from = std.fmt.parseInt(usize, t, 10) catch return error.BadPassRows;
 +    // TF_DS_KEEP_CANCELLED=0: a prompt pass its client left keeps nothing (as before #84); unset or 1: its state at the
