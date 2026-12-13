@@ -1,19 +1,20 @@
-From 425016adbb24848ad7668969882f53db065ed567 Mon Sep 17 00:00:00 2001
+From 9de9f15713dc27553d1c479b0ec61095a505100b Mon Sep 17 00:00:00 2001
 From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 03:25:35 -0800
+Date: Sun, 13 Dec 2026 04:18:27 -0800
 Subject: [PATCH 2/2] dsv41 loop: confidence-gated looping, graduated depth,
  adaptive thresholds and the metric selector
 
+The confidence gate: probe at depth 1, replay the round at a graduated depth of 0..N extra passes set by the deepest row's deficit below its floor (TF_DS_LOOP_CONFIDENCE_METRIC=top1|margin|entropy|composite); skipped passes' rings are mirrored from the base ring's state on both ranks; the floors are a static number, request/conversation rolling averages, or request/conversation mean-minus-2-sigma outliers; TF_DS_LOOP_CONFIDENCE_DEBUG logs every round. Both forward loops translate the gate's extra-pass override through passCountFor, and a prefill's first slice clears it so a gated round's depth cannot leak into interleaved prefill.
 ---
- zig/src/families/dsv41/lanes.zig   | 862 ++++++++++++++++++++++++++++-
- zig/src/families/dsv41/loop.zig    | 486 +++++++++++++++-
- zig/src/families/dsv41/model.zig   |  63 ++-
- zig/src/families/dsv41/round.zig   |  30 +
+ zig/src/families/dsv41/lanes.zig   | 883 ++++++++++++++++++++++++++++-
+ zig/src/families/dsv41/loop.zig    | 495 +++++++++++++++-
+ zig/src/families/dsv41/model.zig   |  68 ++-
+ zig/src/families/dsv41/round.zig   |  41 +-
  zig/src/families/dsv41/weights.zig |   2 +-
- 5 files changed, 1411 insertions(+), 32 deletions(-)
+ 5 files changed, 1453 insertions(+), 36 deletions(-)
 
 diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
-index 60a0f13e0..5f919fde8 100644
+index 60a0f13e0..8f10cdd4d 100644
 --- a/zig/src/families/dsv41/lanes.zig
 +++ b/zig/src/families/dsv41/lanes.zig
 @@ -66,7 +66,9 @@ pub var logits_sha = false;
@@ -198,7 +199,7 @@ index 60a0f13e0..5f919fde8 100644
          for (windows, 0..) |w, k| self.rows.streams[k] = w.stream;
          const t3 = m.now();
          defer if (self.prof) |*p| {
-@@ -1523,6 +1592,347 @@ pub const Lanes = struct {
+@@ -1523,6 +1592,349 @@ pub const Lanes = struct {
              p.rows += rows.ids.len;
          };
          const V = m.vocab;
@@ -278,8 +279,9 @@ index 60a0f13e0..5f919fde8 100644
 +            // 0143/0144: the requests' rolling averages take this round's mean probe confidence (every row,
 +            // read or not by the decision's scan); the outlier's variance EMA folds in this round's squared
 +            // deviation from the mean before the update; 0145: the conversation strategies fold into the
-+            // CONVERSATION's state (keyed by group, persisted across turns) instead; both ranks run the same
-+            // updates over the same rounds
++            // CONVERSATION's state (keyed by group, persisted across turns) instead. Only rank 0 runs this gate
++            // block — the follower takes the decision from the confidence_step frame and never reads its taus, so
++            // the follower's EMA state is unused and deliberately never updated
 +            if (cfg.conf_adaptive or cfg.conf_outlier or cfg.conf_conv_adaptive or cfg.conf_conv_outlier) {
 +                for (windows, 0..) |w, k| {
 +                    const row0 = self.built.wins[k].row;
@@ -368,7 +370,8 @@ index 60a0f13e0..5f919fde8 100644
 +                });
 +                logRowConfs(self.conf_skips + self.conf_replays, "post", n_rows, post_confs[0..n_rows]);
 +                if (m.rd.conf_pass_probe) {
-+                    const n_passes: usize = depth; // 0147: only the passes this round ran were probed
++                    // 0147 review fix: the round ran `depth` extra passes plus the baseline = depth + 1 probed passes
++                    const n_passes: usize = depth + 1;
 +                    const pass_logits = try m.roundConfPassLogits(n_rows, n_passes);
 +                    const stride = m.eng.round_rows * V;
 +                    for (0..n_passes) |p| {
@@ -546,7 +549,7 @@ index 60a0f13e0..5f919fde8 100644
          for (windows, out, 0..) |w, *o, k| {
              const row0 = self.built.wins[k].row;
              for (0..w.rows()) |r| {
-@@ -1551,6 +1961,182 @@ pub const Lanes = struct {
+@@ -1551,6 +1963,182 @@ pub const Lanes = struct {
          }
      }
  
@@ -729,7 +732,7 @@ index 60a0f13e0..5f919fde8 100644
      /// verifyFn's windows as both ranks build them (each stream's Lane: slot, extent, part, generation; its pending
      /// row, held drafts and host drafts), then the planner's round (kvRound: its frames go out before the verify's).
      fn roundWins(self: *Lanes, windows: []const be.Window, ids: *[max_streams][max_rows]i32, wins: *[max_streams]Win) !void {
-@@ -2369,6 +2955,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+@@ -2369,6 +2957,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
          m.fill_seq = &.{};
      }
      var built: Built = .{};
@@ -738,7 +741,7 @@ index 60a0f13e0..5f919fde8 100644
      var step: u64 = 0;
      var slot: usize = 0;
      var img_rows: std.ArrayList(u8) = .empty; // a prompt's image rows as their pieces come
-@@ -2423,6 +3011,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+@@ -2423,6 +3013,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
              13 => .fill_slice,
              14 => .pass_keyed,
              15 => .head_fallback,
@@ -746,7 +749,7 @@ index 60a0f13e0..5f919fde8 100644
              else => return error.BadFrame,
          };
          if (try r.int(u64) != step) return error.OutOfStep;
-@@ -2430,8 +3019,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+@@ -2430,8 +3021,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
          if (spill) |sd| sd.service(std.time.ns_per_ms); // (rank 0 pumps between its primitives alike)
          // a chunk's read-ahead of the next is done before anything but that chunk (a prompt's ids may change)
          // (a round beside a part-run chunk leaves the read-ahead running, as rank 0's park does: Model.pauseAhead)
@@ -758,7 +761,7 @@ index 60a0f13e0..5f919fde8 100644
              if (kind == .verify or kind == .pass or kind == .head_fallback) {
                  m.pauseAhead();
              } else {
-@@ -2496,6 +3086,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+@@ -2496,6 +3088,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                      if (kvf) |kf| try kf.checkWin(wins[k].slot, wins[k].base, wins[k].end, @intCast(wins[k].part), wins[k].gen);
                  }
                  const rows = try built.build(gpa, &seqs, wins[0..nw]);
@@ -767,7 +770,7 @@ index 60a0f13e0..5f919fde8 100644
                  if (spill) |sd| for (wins[0..nw]) |w| sd.bump(w.base + w.start, w.base + w.start + w.ids.len);
                  m.verifyMode(rows, built.absorb[0..nw], loop_on, fast_head_k) catch |err| try roundRefused(err);
                  if (m.prof) {
-@@ -2511,6 +3103,21 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+@@ -2511,6 +3105,21 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
                  if (rcount == 0 or rcount > round.max_rows) return error.BadFrame;
                  m.finishFullHead(@intCast(rcount)) catch |err| try roundRefused(err);
              },
@@ -789,7 +792,7 @@ index 60a0f13e0..5f919fde8 100644
              .pass, .pass_keyed => {
                  const n = try r.int(u32);
                  const steps = try r.int(u32);
-@@ -2643,6 +3250,204 @@ test "a frame's fields read back as written" {
+@@ -2643,6 +3252,204 @@ test "a frame's fields read back as written" {
      try std.testing.expectError(error.ShortFrame, r.int(u8));
  }
  
@@ -994,7 +997,7 @@ index 60a0f13e0..5f919fde8 100644
  test "a fill_slice frame reads back as written, with the chunk on the first slice only" {
      const gpa = std.testing.allocator;
      var w: Wire = .{};
-@@ -3714,3 +4519,38 @@ test "passCap: resume_rows below pass_from, then pass_rows" {
+@@ -3714,3 +4521,57 @@ test "passCap: resume_rows below pass_from, then pass_rows" {
      try std.testing.expectEqual(@as(usize, model.resume_rows), ln.passCap(3 * model.resume_rows));
      try std.testing.expectEqual(@as(usize, model.chunk_rows), ln.passCap(4 * model.resume_rows));
  }
@@ -1018,6 +1021,25 @@ index 60a0f13e0..5f919fde8 100644
 +    try std.testing.expectEqual(@as(u8, 0), Lanes.roundDepth(&all_up, taus[0..2], 2));
 +}
 +
++test "passCountFor translates the gate's extra-pass override into total passes" {
++    // 0 = no gated override: the full trained depth
++    try std.testing.expectEqual(@as(usize, 4), loop_mod.passCountFor(0, 4));
++    // k extras -> k + 1 total passes; the max deficit reaches the full trained depth
++    try std.testing.expectEqual(@as(usize, 2), loop_mod.passCountFor(1, 4));
++    try std.testing.expectEqual(@as(usize, 3), loop_mod.passCountFor(2, 4));
++    try std.testing.expectEqual(@as(usize, 4), loop_mod.passCountFor(3, 4));
++    // the mirror complement for a gated round: executed rings (extras) + mirrored rings ([k, cfg.depth-1)) = all
++    // N rings. (k = 0 sets no override: the round runs every pass and the mirror is a harmless no-op prefix.)
++    const n: usize = 3; // cfg.depth - 1 for cfg.depth = 4
++    var k: usize = 1;
++    while (k <= n) : (k += 1) {
++        const total: usize = loop_mod.passCountFor(@intCast(k), 4);
++        const executed_rings: usize = total - 1;
++        const mirrored_rings: usize = (4 - 1) - @as(usize, k);
++        try std.testing.expectEqual(n, executed_rings + mirrored_rings);
++    }
++}
++
 +test "rowCert reads the configured metric" {
 +    const split = [_]f32{ 0.0, @log(@as(f32, 1.0) / 3.0) }; // p1 0.75, p2 0.25 -> margin 0.5
 +    try std.testing.expectApproxEqAbs(Lanes.rowConfidence(&split), Lanes.rowCert(&split, .top1), 1e-12);
@@ -1034,7 +1056,7 @@ index 60a0f13e0..5f919fde8 100644
 +    try std.testing.expect(comp >= 0.0 and comp <= 1.0);
 +}
 diff --git a/zig/src/families/dsv41/loop.zig b/zig/src/families/dsv41/loop.zig
-index 8b3d06431..7b6cfb698 100644
+index 8b3d06431..c8f24505f 100644
 --- a/zig/src/families/dsv41/loop.zig
 +++ b/zig/src/families/dsv41/loop.zig
 @@ -2,23 +2,60 @@
@@ -1103,7 +1125,7 @@ index 8b3d06431..7b6cfb698 100644
  const Config = @import("config.zig").Config;
  const max_layers = @import("config.zig").max_layers;
  const plan = @import("plan.zig");
-@@ -28,12 +65,26 @@ const round = @import("round.zig");
+@@ -28,12 +65,35 @@ const round = @import("round.zig");
  
  pub const entry_eps: f32 = 1e-6;
  pub const max_depth: usize = 4;
@@ -1115,6 +1137,15 @@ index 8b3d06431..7b6cfb698 100644
  
  pub const CdRef = enum { prev, first };
  
++/// 0147 review fix: the confidence gate's override counts the EXTRA passes a round runs (k extras; 0 = no gated
++/// override set); the forward loops count TOTAL passes (baseline + extras). This single translation keeps both
++/// consumers — model.zig's chunk loop and round.zig's recurrent core — on one convention: an override of k makes
++/// the round run k extra passes, the mirror leaves rings [k, cfg.depth-1) at base state, and an override of 0
++/// means "no gated override: run the full trained depth".
++pub fn passCountFor(override: u8, cfg_depth: usize) usize {
++    return if (override != 0) @as(usize, override) + 1 else cfg_depth;
++}
++
  pub const EnvConfig = struct {
      depth: usize = 1,
 +    gated: bool = false, // TF_DS_LOOP=confidence-N: a looping round probes at T=1 and replays only when a row's confidence is low
@@ -1130,7 +1161,7 @@ index 8b3d06431..7b6cfb698 100644
      dir: ?[]const u8 = null,
      omega: f32 = 0.0,
      cd_ref: CdRef = .prev,
-@@ -45,11 +96,55 @@ pub const EnvConfig = struct {
+@@ -45,11 +105,55 @@ pub const EnvConfig = struct {
          return self.depth > 1;
      }
  
@@ -1188,7 +1219,7 @@ index 8b3d06431..7b6cfb698 100644
          }
          if (std.c.getenv("TF_DS_LOOP_DIR")) |v| {
              const s = std.mem.span(v);
-@@ -75,6 +170,25 @@ pub const EnvConfig = struct {
+@@ -75,6 +179,25 @@ pub const EnvConfig = struct {
              const s = std.mem.span(v);
              cfg.lora_bf16 = std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
          }
@@ -1214,7 +1245,7 @@ index 8b3d06431..7b6cfb698 100644
          return cfg;
      }
  };
-@@ -173,7 +287,7 @@ pub const State = struct {
+@@ -173,7 +296,7 @@ pub const State = struct {
          sp: plan.Split,
          chunk_cap: usize,
      ) !?*State {
@@ -1223,7 +1254,7 @@ index 8b3d06431..7b6cfb698 100644
          if (!cfg.enabled()) return null;
          if (cfg.depth > max_depth) return error.UnsupportedLoopDepth;
          if (sp.pair != null) return error.Loop2DNotPortedYet; // TP2 supported (TP4 2D future)
-@@ -334,9 +448,20 @@ pub const State = struct {
+@@ -334,9 +457,20 @@ pub const State = struct {
          st.sh_act = try arena.take(chunk_cap * inter_local * 2);
          st.sh_d_rd = try arena.take(r_max * c.hidden * 4);
  
@@ -1246,7 +1277,7 @@ index 8b3d06431..7b6cfb698 100644
          );
          return st;
      }
-@@ -944,6 +1069,10 @@ test "loop EnvConfig defaults are disabled (stock)" {
+@@ -944,6 +1078,10 @@ test "loop EnvConfig defaults are disabled (stock)" {
      const cfg: EnvConfig = .{};
      try std.testing.expect(!cfg.enabled());
      try std.testing.expectEqual(@as(usize, 1), cfg.depth);
@@ -1257,7 +1288,7 @@ index 8b3d06431..7b6cfb698 100644
      try std.testing.expectEqual(@as(f32, 0.0), cfg.omega);
      try std.testing.expectEqual(CdRef.prev, cfg.cd_ref);
      try std.testing.expect(!cfg.zero);
-@@ -951,6 +1080,311 @@ test "loop EnvConfig defaults are disabled (stock)" {
+@@ -951,6 +1089,311 @@ test "loop EnvConfig defaults are disabled (stock)" {
      try std.testing.expect(!cfg.lora_bf16);
  }
  
@@ -1569,7 +1600,7 @@ index 8b3d06431..7b6cfb698 100644
  test "isAllZeroF32 detects zeroed gate tensors" {
      const z = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
      const nz = [_]u8{ 0, 0, 0, 0, 0, 0, 0x80, 0x3f };
-@@ -992,18 +1426,36 @@ fn setEnv(name: []const u8, value: ?[]const u8) void {
+@@ -992,18 +1435,36 @@ fn setEnv(name: []const u8, value: ?[]const u8) void {
  
  test "TF_DS_LORA_BF16 picks the LoRA dtype: unset is fp32, 1 and true are bf16, anything else stays fp32" {
      setEnv("TF_DS_LORA_BF16", null);
@@ -1614,7 +1645,7 @@ index 8b3d06431..7b6cfb698 100644
 +    setEnv("TF_DS_LOOP_CONFIDENCE_METRIC", null); // leave the environment as we found it
 +}
 diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
-index f8e016ca6..469c7a1ab 100644
+index f8e016ca6..3d8bae9ca 100644
 --- a/zig/src/families/dsv41/model.zig
 +++ b/zig/src/families/dsv41/model.zig
 @@ -191,6 +191,7 @@ pub const Model = struct {
@@ -1637,19 +1668,31 @@ index f8e016ca6..469c7a1ab 100644
          if (mode != .off or window != pool) m.notePlan(mode, pl);
          return m;
      }
-@@ -1552,7 +1558,10 @@ pub const Model = struct {
+@@ -1535,6 +1541,10 @@ pub const Model = struct {
+             if (lo != 0 or hi != c.layers) return error.BadSlice;
+         } else if (hi <= lo or hi > c.layers) return error.BadSlice;
+         if (lo == 0) {
++            // 0147 review fix: a chunk's first slice starts a prefill — run it at the full trained depth; a previous
++            // round's gated override must not leak into prefill (the gate only sets the override for gated replays,
++            // which never reach sliceRun)
++            m.rd.loop_depth_override = 0;
+             m.dropChunk();
+             try m.openChunk(seq, args);
+         } else if (!rs.live or rs.next != lo or seq.len != rs.args.start + rs.args.n) return error.BadSlice;
+@@ -1552,7 +1562,11 @@ pub const Model = struct {
              }
              try e.ops.copyRows(e.s, ch.h, row_h, loop_state.ch_anchor_h, row_h, row_h, cn);
              try e.ops.copyRows(e.s, ch.pre, row_p, loop_state.ch_anchor_pre, row_p, row_p, cn);
 -            for (0..loop_state.cfg.depth) |p| {
 +            // 0147: the confidence gate's graduated depth — a round runs 0..cfg.depth-1 extra passes chosen by
 +            // confidence (lanes.zig's gate sets rd.loop_depth_override on both ranks); 0 = the full trained depth.
-+            const depth_now: usize = if (m.rd.loop_depth_override != 0) m.rd.loop_depth_override else loop_state.cfg.depth;
++            // passCountFor translates the gate's extra-pass count into the total passes this loop runs.
++            const depth_now: usize = loop_mod.passCountFor(m.rd.loop_depth_override, loop_state.cfg.depth);
 +            for (0..depth_now) |p| {
                  if (p >= 1) {
                      try loop_state.applyWorkspaceEntry(e, p, loop_state.ch_anchor_h, ch.h, ch.h_alt, cn);
                      std.mem.swap(u64, &ch.h, &ch.h_alt);
-@@ -1582,7 +1591,7 @@ pub const Model = struct {
+@@ -1582,7 +1596,7 @@ pub const Model = struct {
                  if (loop_state.cfg.omega != 0.0) {
                      if (loop_state.cfg.cd_ref == .first and p == 0) {
                          try e.ops.copyRows(e.s, ch.h, row_h, loop_state.ch_s_first, row_h, row_h, cn);
@@ -1658,7 +1701,7 @@ index f8e016ca6..469c7a1ab 100644
                          try e.ops.copyRows(e.s, ch.h, row_h, loop_state.ch_s_prev, row_h, row_h, cn);
                      }
                  }
-@@ -1597,7 +1606,7 @@ pub const Model = struct {
+@@ -1597,7 +1611,7 @@ pub const Model = struct {
                  m.rs.reset();
                  return .encoder_only;
              }
@@ -1667,7 +1710,7 @@ index f8e016ca6..469c7a1ab 100644
                  const ref_h = if (loop_state.cfg.cd_ref == .first) loop_state.ch_s_first else loop_state.ch_s_prev;
                  try loop_state.applyLoopCd(e, ch.h, ref_h, ch.h_alt, cn);
                  std.mem.swap(u64, &ch.h, &ch.h_alt);
-@@ -1650,6 +1659,12 @@ pub const Model = struct {
+@@ -1650,6 +1664,12 @@ pub const Model = struct {
          const t0 = m.now();
          m.rd.loop_on = loop_on;
          m.rd.fast_head_k = fast_head_k;
@@ -1680,7 +1723,7 @@ index f8e016ca6..469c7a1ab 100644
          try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null);
          if (m.prof) {
              m.t_enqueue = m.now() - t0;
-@@ -1685,6 +1700,31 @@ pub const Model = struct {
+@@ -1685,6 +1705,31 @@ pub const Model = struct {
          if (m.prof) m.t_absorb = m.now() - t1;
      }
  
@@ -1712,7 +1755,7 @@ index f8e016ca6..469c7a1ab 100644
      /// The rounds' GPU clocks (a profile): the forward's start and each stretch's ends, for its gaps.
      pub fn useClock(m: *Model, marks: u8) !void {
          m.rd.clk_marks = marks == 1 or marks == 3;
-@@ -1792,6 +1832,23 @@ pub const Model = struct {
+@@ -1792,6 +1837,23 @@ pub const Model = struct {
          return m.logits[0 .. R * m.vocab];
      }
  
@@ -1737,7 +1780,7 @@ index f8e016ca6..469c7a1ab 100644
      pub fn rowLogitsHost(m: *Model, row: usize) ![]const f32 {
          const d = m.ctx.d;
 diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
-index c13d043c5..983bf3885 100644
+index c13d043c5..43cc3aa97 100644
 --- a/zig/src/families/dsv41/round.zig
 +++ b/zig/src/families/dsv41/round.zig
 @@ -209,6 +209,16 @@ pub const Round = struct {
@@ -1769,7 +1812,21 @@ index c13d043c5..983bf3885 100644
          rd.head_local_topk = try a.take(e.world * max_rows * 2 * head_topk_k * 4);
          rd.fast_head_k = 0;
          rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
-@@ -1829,6 +1844,21 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+@@ -1814,8 +1829,11 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+             try e.ops.copyRows(e.s, h, row_h, lp.rd_anchor_h, row_h, row_h, R);
+             try e.ops.copyRows(e.s, pre, row_p, lp.rd_anchor_pre, row_p, row_p, R);
+ 
+-            // 2. Recurrent core passes p = 0 .. depth - 1 over [core_start, core_end)
+-            for (0..lp.cfg.depth) |p| {
++            // 2. Recurrent core passes p = 0 .. depth_now - 1 over [core_start, core_end)
++            // 0147 review fix: depth_now is the gated round's TOTAL passes — the gate's override counts extra
++            // passes and passCountFor translates (k extras -> k + 1 total); 0 = the full trained depth.
++            const depth_now: usize = loop_mod.passCountFor(rd.loop_depth_override, lp.cfg.depth);
++            for (0..depth_now) |p| {
+                 if (p >= 1) {
+                     try lp.applyWorkspaceEntry(e, p, lp.rd_anchor_h, h, spare, R);
+                     std.mem.swap(u64, &h, &spare);
+@@ -1829,17 +1847,32 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
                      try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
                      pending = null;
                  }
@@ -1791,6 +1848,19 @@ index c13d043c5..983bf3885 100644
                  if (lp.cfg.omega != 0.0) {
                      if (lp.cfg.cd_ref == .first and p == 0) {
                          try e.ops.copyRows(e.s, h, row_h, lp.rd_s_first, row_h, row_h, R);
+-                    } else if (lp.cfg.cd_ref == .prev and p + 2 == lp.cfg.depth) {
++                    } else if (lp.cfg.cd_ref == .prev and p + 2 == depth_now) {
+                         try e.ops.copyRows(e.s, h, row_h, lp.rd_s_prev, row_h, row_h, R);
+                     }
+                 }
+             }
+ 
+             // 3. Optional LoopCD-Hidden contrast before coda layer core_end (L36)
+-            if (lp.cfg.depth >= 2 and lp.cfg.omega != 0.0) {
++            if (depth_now >= 2 and lp.cfg.omega != 0.0) {
+                 const ref_h = if (lp.cfg.cd_ref == .first) lp.rd_s_first else lp.rd_s_prev;
+                 try lp.applyLoopCd(e, h, ref_h, spare, R);
+                 std.mem.swap(u64, &h, &spare);
 diff --git a/zig/src/families/dsv41/weights.zig b/zig/src/families/dsv41/weights.zig
 index 2071d99d8..4f106286e 100644
 --- a/zig/src/families/dsv41/weights.zig

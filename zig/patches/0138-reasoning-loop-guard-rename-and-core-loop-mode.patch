@@ -1,9 +1,10 @@
-From 5017f2490d6cdfbe7ba1c861b993b4aa9e242904 Mon Sep 17 00:00:00 2001
+From 6d999aa91b299e3f6ec5967419be2585ef1f1f68 Mon Sep 17 00:00:00 2001
 From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 03:46:01 -0800
-Subject: [PATCH] lanes/server: hard-rename the reasoning loop guard and thread
- the conversation group
+Date: Sun, 13 Dec 2026 04:18:27 -0800
+Subject: [PATCH 1/2] lanes/server: hard-rename the reasoning loop guard and
+ thread the conversation group
 
+The gate's rename (LOOP_GUARD -> REASONING_LOOP_GUARD, --loop-guard -> --reasoning-loop-guard, old names refused at startup), the loop-mode parse and policy enum in the core, and the conversation group on each stream: a conversation's group is assigned on its first request (join on miss), not only on a cache hit, so conversation-scoped thresholds persist across a conversation's turns.
 ---
  zig/src/core/engine_api.zig                   |  13 +-
  zig/src/core/lane_host.zig                    |  23 ++-
@@ -11,12 +12,12 @@ Subject: [PATCH] lanes/server: hard-rename the reasoning loop guard and thread
  .../core/lanes/long_loop_backport_test.zig    |  10 +-
  zig/src/core/lanes/long_loop_test.zig         |   2 +-
  zig/src/core/lanes/stream.zig                 | 113 +++++++++++--
- zig/src/server/chat.zig                       | 152 +++++++++++-------
+ zig/src/server/chat.zig                       | 157 +++++++++++-------
  zig/src/server/cli.zig                        |   6 +-
  zig/src/server/main.zig                       |   2 +-
  zig/src/server/serve.zig                      |   6 +-
  zig/src/server/server.zig                     |   2 +-
- 11 files changed, 282 insertions(+), 115 deletions(-)
+ 11 files changed, 287 insertions(+), 115 deletions(-)
 
 diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
 index a6d917c5c..de3681bae 100644
@@ -543,10 +544,10 @@ index 888c197a5..3406c22f2 100644
 +    try std.testing.expect(parseLoopMode("AUTO") == null);
 +}
 diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
-index cff0a2179..34a09686e 100644
+index cff0a2179..0ed87fdc4 100644
 --- a/zig/src/server/chat.zig
 +++ b/zig/src/server/chat.zig
-@@ -143,47 +143,52 @@ fn flag(f: Value, key: []const u8) ?bool {
+@@ -143,47 +143,57 @@ fn flag(f: Value, key: []const u8) ?bool {
      return v.truthy();
  }
  
@@ -616,7 +617,12 @@ index cff0a2179..34a09686e 100644
 +        .low_confidence => true,
 +    };
 +    if (!on) return @intFromEnum(api.LoopPolicy.off);
-+    if (lm.think_only) return @intFromEnum(api.LoopPolicy.think_only);
++    // 0147 review fix: the confidence-gated think-scope pair is its own policy (4 = confidence_think);
++    // short-circuiting on think_only alone made low_confidence_thinking_only log as plain "think"
++    if (lm.think_only) return if (lm.kind == .low_confidence)
++        @intFromEnum(api.LoopPolicy.low_confidence_thinking_only)
++    else
++        @intFromEnum(api.LoopPolicy.think_only);
 +    return if (lm.kind == .low_confidence) @intFromEnum(api.LoopPolicy.low_confidence) else @intFromEnum(api.LoopPolicy.always);
  }
  
@@ -630,7 +636,7 @@ index cff0a2179..34a09686e 100644
          else => "on",
      };
  }
-@@ -262,8 +267,8 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+@@ -262,8 +272,8 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
      if (thinking) {
          const budget_field = f.get("thinking_budget");
          const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
@@ -641,7 +647,7 @@ index cff0a2179..34a09686e 100644
              if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
              request.think_close = srv.thinkClose(request.structure != null);
              request.think_end = srv.think_close_end;
-@@ -933,63 +938,88 @@ test "TF_DS_LOOP_MODE resolves every documented loop-policy mode" {
+@@ -933,63 +943,88 @@ test "TF_DS_LOOP_MODE resolves every documented loop-policy mode" {
      setEnv("TF_DS_LOOP_MODE", "always");
      try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(false, "low"));
      try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "high"));
@@ -725,7 +731,7 @@ index cff0a2179..34a09686e 100644
 -    // an unknown mode falls back to the always default; the match is exact (case and spacing)
 +    // "low_confidence_thinking_only": the think-scope pair
 +    setEnv("TF_DS_LOOP_MODE", "low_confidence_thinking_only");
-+    try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicy(true, "low"));
++    try std.testing.expectEqual(@as(u8, 4), resolveLoopPolicy(true, "low"));
 +    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "low"));
 +    // an unknown mode resolves defensively to off (startup refuses it first); the match is exact
      setEnv("TF_DS_LOOP_MODE", "bogus");
