@@ -1,12 +1,12 @@
-From 690a6b893f1d03f951b87c3f4696df337be2df3f Mon Sep 17 00:00:00 2001
+From 5017f2490d6cdfbe7ba1c861b993b4aa9e242904 Mon Sep 17 00:00:00 2001
 From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 03:25:35 -0800
-Subject: [PATCH 1/2] lanes/server: hard-rename the reasoning loop guard and
- thread the conversation group
+Date: Sun, 13 Dec 2026 03:46:01 -0800
+Subject: [PATCH] lanes/server: hard-rename the reasoning loop guard and thread
+ the conversation group
 
 ---
  zig/src/core/engine_api.zig                   |  13 +-
- zig/src/core/lane_host.zig                    |  10 +-
+ zig/src/core/lane_host.zig                    |  23 ++-
  zig/src/core/lanes/engine_test.zig            |  68 ++++++--
  .../core/lanes/long_loop_backport_test.zig    |  10 +-
  zig/src/core/lanes/long_loop_test.zig         |   2 +-
@@ -16,7 +16,7 @@ Subject: [PATCH 1/2] lanes/server: hard-rename the reasoning loop guard and
  zig/src/server/main.zig                       |   2 +-
  zig/src/server/serve.zig                      |   6 +-
  zig/src/server/server.zig                     |   2 +-
- 11 files changed, 270 insertions(+), 114 deletions(-)
+ 11 files changed, 282 insertions(+), 115 deletions(-)
 
 diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
 index a6d917c5c..de3681bae 100644
@@ -57,7 +57,7 @@ index a6d917c5c..de3681bae 100644
      /// The engine keeps prompt states between requests, so a reply's `prefilled` counts the tokens it restored.
      prompt_cache: bool = false,
 diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
-index 2da805ab3..e2da39320 100644
+index 2da805ab3..eb53f821b 100644
 --- a/zig/src/core/lane_host.zig
 +++ b/zig/src/core/lane_host.zig
 @@ -425,7 +425,7 @@ pub const LaneHost = struct {
@@ -69,7 +69,39 @@ index 2da805ab3..e2da39320 100644
          var ms: i96 = 0;
          if (std.c.getenv("TF_DS_PREFILL_INTERLEAVE_MS")) |v| ms = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
          // step-ahead stays off beside the engine's prompt pass in pieces (TF_FILL_CHUNKS): a pass that fills between rounds is
-@@ -1190,11 +1190,12 @@ pub const LaneHost = struct {
+@@ -1161,12 +1161,13 @@ pub const LaneHost = struct {
+         var reuse: lanes.stream.Reuse = .{};
+         // the entry may not outlive this stream's own pass: a cut-in between its pieces (or another pass's keep before
+         // it opens) can evict it, so the job holds it by serial (#36) and the backend checks its state is still kept
++        var join_entry: ?*pc.Entry = null;
+         if (cacheable(r)) if (h.cache) |store| if (store.lookup(h.gpa, r.cacheKey(), r.history_len, r.shared_prefixes, r.chunks)) |l| {
+             job.entry = if (l.entry) |e| e.ref() else null;
+             job.kept0 = store.counts.kept;
+             job.marks = l.marks;
+             reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept } };
+-            if (store.groups) job.join = store.join(r.cacheKey(), l.entry, r.images.len == 0 and r.drafts);
++            join_entry = l.entry;
+             if (l.entry) |e| {
+                 job.parent = e.point;
+                 job.fork = e.at;
+@@ -1174,6 +1175,16 @@ pub const LaneHost = struct {
+             // its rows' computation: the resumed state's forked at its position (written or not), else its own
+             job.lineage = store.passLineage(l.entry) catch &.{};
+         } else |_| {};
++        // A conversation's group is assigned on its first request, not only on a cache hit: a miss (a new
++        // conversation) takes a new group here, so the state the turn keeps records that group and the turns that
++        // follow inherit it (the conversation_average/conversation_outlier gates key their rolling EMA by it, and
++        // the pool's conversation accounting sees it too). On a hit, join continues the hit's conversation when the
++        // prompt is evidence of it, and assigns a new group when it is not.
++        if (cacheable(r)) {
++            if (h.cache) |store| {
++                if (store.groups) job.join = store.join(r.cacheKey(), join_entry, r.images.len == 0 and r.drafts);
++            }
++        }
+         job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch return h.drop(job, "the drafter could not start");
+         job.stream = lanes.Stream.init(h.gpa, .{
+             .id = "request",
+@@ -1190,11 +1201,12 @@ pub const LaneHost = struct {
              .think_budget = r.think_budget,
              .think_close = r.think_close,
              .think_end = if (r.think_end) |t| t else -1,
@@ -84,7 +116,7 @@ index 2da805ab3..e2da39320 100644
                  else => .always,
              },
              .call = if (r.call) |c| .{
-@@ -1209,6 +1210,7 @@ pub const LaneHost = struct {
+@@ -1209,6 +1221,7 @@ pub const LaneHost = struct {
              .chunks = r.chunks,
              .reuse = reuse,
              .images = r.images,
@@ -92,7 +124,7 @@ index 2da805ab3..e2da39320 100644
              .structure = grammar,
          }) catch {
              job.proposer.deinit();
-@@ -1364,7 +1366,7 @@ pub const LaneHost = struct {
+@@ -1364,7 +1377,7 @@ pub const LaneHost = struct {
          const r = job.request;
          const lone = h.lone orelse return false;
          if (job.warm != null) return false;
