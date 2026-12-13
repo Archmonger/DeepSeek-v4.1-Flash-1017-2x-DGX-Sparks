@@ -1,6 +1,6 @@
-From 7bb4a5a5279f592c68c0e6db22141a02c99a9274 Mon Sep 17 00:00:00 2001
+From 805e9bb1d86f32874a2700f70ba51d9a8d310559 Mon Sep 17 00:00:00 2001
 From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 05:55:47 -0800
+Date: Sun, 13 Dec 2026 15:35:08 -0800
 Subject: [PATCH] dsv41 loop: confidence-gated looping, graduated depth,
  adaptive thresholds and the metric selector
 
@@ -1063,7 +1063,7 @@ index 60a0f13e0..e155bc69f 100644
 +    try std.testing.expect(comp >= 0.0 and comp <= 1.0);
 +}
 diff --git a/zig/src/families/dsv41/loop.zig b/zig/src/families/dsv41/loop.zig
-index 8b3d06431..410c4a558 100644
+index 8b3d06431..9888d60d6 100644
 --- a/zig/src/families/dsv41/loop.zig
 +++ b/zig/src/families/dsv41/loop.zig
 @@ -2,23 +2,60 @@
@@ -1163,7 +1163,7 @@ index 8b3d06431..410c4a558 100644
 +    conf_conv_adaptive: bool = false, // TF_DS_LOOP_CONFIDENCE_THRESHOLD=conversation_average (0145): the floor is the CONVERSATION's rolling-average probe confidence (keyed by group, persisted across its turns), not conf_threshold
 +    conf_conv_outlier: bool = false, // TF_DS_LOOP_CONFIDENCE_THRESHOLD=conversation_outlier (0145): the floor is the conversation's rolling mean minus K sigmas of its rolling variance
 +    conf_debug: bool = false, // TF_DS_LOOP_CONFIDENCE_DEBUG: rank 0 logs every gated round's confidence diagnostic (0140)
-+    state_hash: bool = false, // TF_DS_LOOP_STATE_HASH: rank 0 logs each round's host-side state identity (slot/extent/group) and a hash of the stream's window-ring slice — the isolation facility for gate trajectory divergence
++    state_hash: bool = false, // TF_DS_LOOP_STATE_HASH: rank 0 logs each gated round's host-side state identity (slot/extent/group/rows) — the isolation facility for gate trajectory divergence
 +    conf_metric: ConfMetric = .top1, // TF_DS_LOOP_CONFIDENCE_METRIC (0147): what the gate's row confidence reads; top-1 saturates, margin/entropy/composite resolve the distribution's shape
 +    mode: ?lanes.stream.LoopMode = null, // TF_DS_LOOP_MODE, parsed at startup (null = unset or empty = the default)
      dir: ?[]const u8 = null,
