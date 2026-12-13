@@ -1,6 +1,6 @@
-From bd9481443ae345e4b05efa1fc908614d338446ae Mon Sep 17 00:00:00 2001
+From 775427f148a83a197f79d91cbae04f120718b3bc Mon Sep 17 00:00:00 2001
 From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 05:01:57 -0800
+Date: Sun, 13 Dec 2026 05:35:51 -0800
 Subject: [PATCH 1/2] lanes/server: hard-rename the reasoning loop guard and
  thread the conversation group
 
