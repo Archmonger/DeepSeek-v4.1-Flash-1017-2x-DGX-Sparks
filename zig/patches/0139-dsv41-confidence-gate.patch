@@ -1,10 +1,10 @@
-From d10fe0a46866266cad1afe32d006df0fe3825049 Mon Sep 17 00:00:00 2001
+From a8f7c45c63887852bb3daeca5cb374b90a3b5dab Mon Sep 17 00:00:00 2001
 From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 04:46:24 -0800
+Date: Sun, 13 Dec 2026 05:01:57 -0800
 Subject: [PATCH 2/2] dsv41 loop: confidence-gated looping, graduated depth,
  adaptive thresholds and the metric selector
 
-The confidence gate: probe at depth 1, replay the round at a graduated depth of 0..N extra passes set by the deepest row's deficit below its floor (TF_DS_LOOP_CONFIDENCE_METRIC=top1|margin|entropy|composite); skipped passes' rings are mirrored from the base ring's state on both ranks; the floors are a static number, request/conversation rolling averages, or request/conversation mean-minus-2-sigma outliers; TF_DS_LOOP_CONFIDENCE_DEBUG logs every round. Both forward loops translate the gate's extra-pass override through passCountFor, a prefill's first slice clears it so a gated round's depth cannot leak into interleaved prefill, the per-pass probe's blocks stride within their allocation, and the per-pass curve logs the passes whose blocks read back.
+The confidence gate: probe at depth 1, replay the round at a graduated depth of 0..N extra passes set by the deepest row's deficit below its floor (TF_DS_LOOP_CONFIDENCE_METRIC=top1|margin|entropy|composite); skipped passes' rings are mirrored from the base ring's state on both ranks; the floors are a static number, request/conversation rolling averages, or request/conversation mean-minus-2-sigma outliers; TF_DS_LOOP_CONFIDENCE_DEBUG logs every round; TF_DS_LOOP_STATE_HASH logs each gated round's state identity and ring-slice hashes. Both forward loops translate the gate's extra-pass override through passCountFor, a prefill's first slice clears it so a gated round's depth cannot leak into interleaved prefill, the per-pass probe's blocks stride within their allocation, and the per-pass curve logs the passes whose blocks read back.
 ---
  zig/src/families/dsv41/lanes.zig   | 883 ++++++++++++++++++++++++++++-
  zig/src/families/dsv41/loop.zig    | 495 +++++++++++++++-
