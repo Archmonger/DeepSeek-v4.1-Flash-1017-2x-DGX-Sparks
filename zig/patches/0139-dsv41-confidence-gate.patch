@@ -1,4 +1,4 @@
-From f3b4e59ad5a66dbbabfd723e168034b480eba41c Mon Sep 17 00:00:00 2001
+From 33572e42135f8efd70d82735353c74b8b883b691 Mon Sep 17 00:00:00 2001
 From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 16:08:44 -0800
 Subject: [PATCH] dsv41 loop: confidence-gated looping, graduated depth,
@@ -8,13 +8,13 @@ Subject: [PATCH] dsv41 loop: confidence-gated looping, graduated depth,
  zig/src/core/lane_host.zig         |   4 +-
  zig/src/core/lanes/engine_test.zig |   6 +-
  zig/src/core/lanes/stream.zig      |  39 +-
- zig/src/families/dsv41/lanes.zig   | 891 ++++++++++++++++++++++++++++-
+ zig/src/families/dsv41/lanes.zig   | 899 ++++++++++++++++++++++++++++-
  zig/src/families/dsv41/loop.zig    | 504 +++++++++++++++-
  zig/src/families/dsv41/model.zig   |  68 ++-
  zig/src/families/dsv41/round.zig   |  41 +-
  zig/src/families/dsv41/weights.zig |   2 +-
  zig/src/server/chat.zig            |  20 +-
- 9 files changed, 1506 insertions(+), 69 deletions(-)
+ 9 files changed, 1514 insertions(+), 69 deletions(-)
 
 diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
 index eb53f821b..445c79062 100644
@@ -160,7 +160,7 @@ index 3406c22f2..de7f2df5c 100644
      try std.testing.expect(parseLoopMode("AUTO") == null);
  }
 diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
-index 60a0f13e0..e155bc69f 100644
+index 60a0f13e0..854919e1d 100644
 --- a/zig/src/families/dsv41/lanes.zig
 +++ b/zig/src/families/dsv41/lanes.zig
 @@ -66,7 +66,9 @@ pub var logits_sha = false;
@@ -1151,7 +1151,7 @@ index 60a0f13e0..e155bc69f 100644
  test "a fill_slice frame reads back as written, with the chunk on the first slice only" {
      const gpa = std.testing.allocator;
      var w: Wire = .{};
-@@ -3714,3 +4529,57 @@ test "passCap: resume_rows below pass_from, then pass_rows" {
+@@ -3714,3 +4529,65 @@ test "passCap: resume_rows below pass_from, then pass_rows" {
      try std.testing.expectEqual(@as(usize, model.resume_rows), ln.passCap(3 * model.resume_rows));
      try std.testing.expectEqual(@as(usize, model.chunk_rows), ln.passCap(4 * model.resume_rows));
  }
@@ -1173,6 +1173,14 @@ index 60a0f13e0..e155bc69f 100644
 +    try std.testing.expectEqual(@as(u8, 1), Lanes.roundDepth(&confs, &taus, 2));
 +    const all_up = [_]f64{ 0.95, 0.9 };
 +    try std.testing.expectEqual(@as(u8, 0), Lanes.roundDepth(&all_up, taus[0..2], 2));
++    // per-row taus (an outlier floor that moved one row's tau, 0144): each row earns its depth from ITS tau and the
++    // round still takes the deepest -- a row far under a LOW floor (0.10 vs 0.30, rel 2/3) out-depths a row under
++    // the high floor, while a row just under that floor (0.29) earns the same one pass as its partner
++    const mixed_taus = [_]f32{ 0.8, 0.3 };
++    const deep_low = [_]f64{ 0.45, 0.10 };
++    try std.testing.expectEqual(@as(u8, 2), Lanes.roundDepth(&deep_low, &mixed_taus, 2));
++    const near_floor = [_]f64{ 0.45, 0.29 };
++    try std.testing.expectEqual(@as(u8, 1), Lanes.roundDepth(&near_floor, &mixed_taus, 2));
 +}
 +
 +test "passCountFor translates the gate's extra-pass override into total passes" {
