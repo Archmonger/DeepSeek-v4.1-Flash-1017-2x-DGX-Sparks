@@ -202,7 +202,8 @@ DYNAMIC_YARN="${DYNAMIC_YARN:-0}"
 # ---------------------------------------------------------------- the recurrent loop (zig/patches/0139 and later)
 # The shipped defaults: the loop is off. When a setup turns it on, the pairing the design receipts use for
 # r5a-000300 (T=2, omega 0.15, ref prev) with the conversation-outlier confidence gate and the top-1 metric;
-# TF_DS_LOOP_DIR is the container path of the adapter prepare.sh fetches under the PULL gate. The engine parses
+# TF_DS_LOOP_DIR is the container path of the adapter prepare.sh fetches under the PULL gate and while the loop is
+# on (loop off: nothing is fetched). The engine parses
 # TF_DS_LOOP, TF_DS_LOOP_MODE, TF_DS_LOOP_CONFIDENCE_THRESHOLD, TF_DS_LOOP_CONFIDENCE_METRIC and
 # TF_DS_LOOP_CONFIDENCE_DEBUG strictly at startup (0139); CD_OMEGA and CD_REF stay lenient (omega falls back to 0,
 # ref to prev). With TF_DS_LOOP=0 all of them are moot. These must be EXPORTED: start.sh forwards only exported

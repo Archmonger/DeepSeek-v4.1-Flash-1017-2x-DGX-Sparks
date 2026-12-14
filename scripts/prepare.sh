@@ -149,16 +149,19 @@ if [[ "$ENGRAM_ID" == deepseek-ai/DeepSeek-V4.1-Flash-1017 ]]; then
   done
 fi
 log "Engram: $ESNAP ($(du -shL "$ESNAP" | cut -f1))"
-# The recurrent-loop adapter (TF_DS_LOOP_DIR's contents), fetched with the rest when PULL allows fetching from the
-# network: the r5a-000300 folder of the published loop repo, flattened into HF_CACHE/dsv41-loop-adapters/r5a-000300
-# (the containers see it at /hf/dsv41-loop-adapters/r5a-000300). Only this Spark downloads it: the worker reads
-# HF_CACHE over NFS. PULL=0 skips it: place the folder yourself and point TF_DS_LOOP_DIR at it.
+# The recurrent-loop adapter (TF_DS_LOOP_DIR's contents), fetched with the rest when the loop is ON and PULL allows
+# fetching from the network: the r5a-000300 folder of the published loop repo, flattened into
+# HF_CACHE/dsv41-loop-adapters/r5a-000300 (the containers see it at /hf/dsv41-loop-adapters/r5a-000300). Only this
+# Spark downloads it: the worker reads HF_CACHE over NFS. Loop off (TF_DS_LOOP unset or 0): nothing to fetch, the
+# adapter is never downloaded. PULL=0 skips it: place the folder yourself and point TF_DS_LOOP_DIR at it.
 loop_dir="$HF_CACHE/dsv41-loop-adapters/r5a-000300"
 loop_have=1
 for f in loop.json entry.safetensors core/adapter.safetensors coda/adapter.safetensors; do
   [[ -s "$loop_dir/$f" ]] || loop_have=0
 done
-if [[ "${PULL:-1}" != 1 ]]; then
+if [[ -z "${TF_DS_LOOP:-}" || "${TF_DS_LOOP:-0}" == 0 ]]; then
+  log "TF_DS_LOOP is off: skipping the recurrent-loop adapter fetch (enable the loop with TF_DS_LOOP=confidence-N or 1..3 to fetch it)"
+elif [[ "${PULL:-1}" != 1 ]]; then
   warn "PULL=0: skipping the recurrent-loop adapter fetch; place $loop_dir yourself (or set TF_DS_LOOP_DIR elsewhere)"
 elif [[ $loop_have -eq 1 ]]; then
   log "The recurrent-loop adapter is already complete at $loop_dir"
