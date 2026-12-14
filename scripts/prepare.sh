@@ -170,7 +170,7 @@ else
     --include "checkpoints/r5a-000300/*" --local-dir "$stage" >/dev/null || \
     die "cannot download the loop adapter: use your HF read token (HF_TOKEN or hf auth login)"
   mkdir -p "$loop_dir"
-  cp -a "$stage/checkpoints/r5a-000300/." "$loop_dir/"
+  cp -a "$stage/checkpoints/r5a-000300/." "$loop_dir/" || die "cannot flatten the loop adapter download: $stage"
   rm -rf "$stage"
   for f in loop.json entry.safetensors core/adapter.safetensors coda/adapter.safetensors; do
     [[ -s "$loop_dir/$f" ]] || die "the loop adapter download is incomplete: $loop_dir/$f"

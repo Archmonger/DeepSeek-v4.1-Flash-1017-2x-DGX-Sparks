@@ -203,7 +203,10 @@ DYNAMIC_YARN="${DYNAMIC_YARN:-0}"
 # The shipped defaults: the loop is off. When a setup turns it on, the pairing the design receipts use for
 # r5a-000300 (T=2, omega 0.15, ref prev) with the conversation-outlier confidence gate and the top-1 metric;
 # TF_DS_LOOP_DIR is the container path of the adapter prepare.sh fetches under the PULL gate. The engine parses
-# every one of these strictly at startup (0139); with TF_DS_LOOP=0 all of them are moot.
+# TF_DS_LOOP, TF_DS_LOOP_MODE, TF_DS_LOOP_CONFIDENCE_THRESHOLD, TF_DS_LOOP_CONFIDENCE_METRIC and
+# TF_DS_LOOP_CONFIDENCE_DEBUG strictly at startup (0139); CD_OMEGA and CD_REF stay lenient (omega falls back to 0,
+# ref to prev). With TF_DS_LOOP=0 all of them are moot. These must be EXPORTED: start.sh forwards only exported
+# TF_DS_* to the containers (its generic env pass), so a plain assignment here would never reach either rank.
 TF_DS_LOOP="${TF_DS_LOOP:-0}"
 TF_DS_LOOP_MODE="${TF_DS_LOOP_MODE:-confidence_threshold_thinking_only}"
 TF_DS_LOOP_CONFIDENCE_THRESHOLD="${TF_DS_LOOP_CONFIDENCE_THRESHOLD:-conversation_outlier}"
@@ -211,6 +214,7 @@ TF_DS_LOOP_CONFIDENCE_METRIC="${TF_DS_LOOP_CONFIDENCE_METRIC:-top1}"
 TF_DS_LOOP_CD_OMEGA="${TF_DS_LOOP_CD_OMEGA:-0.15}"
 TF_DS_LOOP_CD_REF="${TF_DS_LOOP_CD_REF:-prev}"
 TF_DS_LOOP_DIR="${TF_DS_LOOP_DIR:-/hf/dsv41-loop-adapters/r5a-000300}"
+export TF_DS_LOOP TF_DS_LOOP_MODE TF_DS_LOOP_CONFIDENCE_THRESHOLD TF_DS_LOOP_CONFIDENCE_METRIC TF_DS_LOOP_CD_OMEGA TF_DS_LOOP_CD_REF TF_DS_LOOP_DIR
 LOOP_ADAPTER_ID="${LOOP_ADAPTER_ID:-sliderforthewin/Looped-DeepSeek-V4.1-Flash}"
 LOOP_ADAPTER_REVISION="${LOOP_ADAPTER_REVISION:-051c1fc10cc57c3e1d75897763baddb9cf25f196}"
 
