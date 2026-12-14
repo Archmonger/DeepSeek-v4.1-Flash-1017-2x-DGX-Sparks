@@ -7,7 +7,8 @@
 #      the inputs' tools of the fork's four-node branch at INPUTS_REF, on BASE_IMAGE), then on the worker
 #      (docker save | docker load: only what it lacks is stored)
 #   3. the checkpoint into HF_CACHE (~196 GiB, resumable), at its pinned revision, and Engram's two tables, the base
-#      model's shards 47 and 48 (~203 GB) with its index and config, at theirs
+#      model's shards 47 and 48 (~203 GB) with its index and config, at theirs, and — when PULL allows fetching —
+#      the recurrent-loop adapter's r5a-000300 folder into HF_CACHE/dsv41-loop-adapters
 #   4. the kernel kit: BertholomusAI's kit/ at KIT_REF, its RoPE tables and image routing bias made from the checkpoint,
 #      every file checked against its MANIFEST (the image bias is 1017's own: the one file allowed to differ)
 #   5. Engram's token map, rank 0's weight file (~106 GB, here) and the folder rank 0 serves (the checkpoint's files
@@ -15,8 +16,9 @@
 #   6. a read-only NFS volume of this Spark's HF_CACHE on the worker, checked: every file a rank reads, by size
 #   7. on the worker's own disk: Engram's tables, and rank 1's weight file (~106 GB, written there from the NFS volume)
 # ./start.sh runs this by itself when needed. Safe to re-run: every step skips work that is already done.
-# Pass --rebuild to rebuild the image from scratch; PULL=0 never pulls a published image. VERIFY_SHA=1 also checks Engram's shards against the sha256 the
-# checkpoint's model card lists (a few minutes of reading 203 GB).
+# Pass --rebuild to rebuild the image from scratch; PULL gates fetching from the network: PULL=0 never pulls a
+# published image and fetches no optional artifact (the recurrent-loop adapter), PULL=1 (the default) does both.
+# VERIFY_SHA=1 also checks Engram's shards against the sha256 the checkpoint's model card lists (a few minutes).
 # ABLIT=1 applies Keys' matching Mia EAQ 2.9 bpw overlay in a separate folder. Requires your Hugging Face read token
 # (HF_TOKEN or hf auth login) AND access to https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated;
 # The pinned EAQ v1.1 pack is supported with header and byte-preservation checks.
@@ -147,6 +149,33 @@ if [[ "$ENGRAM_ID" == deepseek-ai/DeepSeek-V4.1-Flash-1017 ]]; then
   done
 fi
 log "Engram: $ESNAP ($(du -shL "$ESNAP" | cut -f1))"
+# The recurrent-loop adapter (TF_DS_LOOP_DIR's contents), fetched with the rest when PULL allows fetching from the
+# network: the r5a-000300 folder of the published loop repo, flattened into HF_CACHE/dsv41-loop-adapters/r5a-000300
+# (the containers see it at /hf/dsv41-loop-adapters/r5a-000300). Only this Spark downloads it: the worker reads
+# HF_CACHE over NFS. PULL=0 skips it: place the folder yourself and point TF_DS_LOOP_DIR at it.
+loop_dir="$HF_CACHE/dsv41-loop-adapters/r5a-000300"
+loop_have=1
+for f in loop.json entry.safetensors core/adapter.safetensors coda/adapter.safetensors; do
+  [[ -s "$loop_dir/$f" ]] || loop_have=0
+done
+if [[ "${PULL:-1}" != 1 ]]; then
+  warn "PULL=0: skipping the recurrent-loop adapter fetch; place $loop_dir yourself (or set TF_DS_LOOP_DIR elsewhere)"
+elif [[ $loop_have -eq 1 ]]; then
+  log "The recurrent-loop adapter is already complete at $loop_dir"
+else
+  command -v hf >/dev/null || die "install the Hugging Face CLI: pip install -U huggingface_hub"
+  log "Downloading the recurrent-loop adapter: $LOOP_ADAPTER_ID checkpoints/r5a-000300 @ ${LOOP_ADAPTER_REVISION:0:8} into $loop_dir"
+  stage=$(mktemp -d "${TMPDIR:-/tmp}/loop-adapter.XXXXXX")
+  hf download "$LOOP_ADAPTER_ID" --revision "$LOOP_ADAPTER_REVISION" \
+    --include "checkpoints/r5a-000300/*" --local-dir "$stage" >/dev/null || \
+    die "cannot download the loop adapter: use your HF read token (HF_TOKEN or hf auth login)"
+  mkdir -p "$loop_dir"
+  cp -a "$stage/checkpoints/r5a-000300/." "$loop_dir/"
+  rm -rf "$stage"
+  for f in loop.json entry.safetensors core/adapter.safetensors coda/adapter.safetensors; do
+    [[ -s "$loop_dir/$f" ]] || die "the loop adapter download is incomplete: $loop_dir/$f"
+  done
+fi
 # a container's view of HF_CACHE (the snapshot's files are links into ../../blobs)
 in_hf() { docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$HF_CACHE:/hf" "$@"; }
 

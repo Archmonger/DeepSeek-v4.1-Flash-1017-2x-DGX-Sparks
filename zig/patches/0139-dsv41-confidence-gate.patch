@@ -1,17 +1,164 @@
-From 805e9bb1d86f32874a2700f70ba51d9a8d310559 Mon Sep 17 00:00:00 2001
+From f3b4e59ad5a66dbbabfd723e168034b480eba41c Mon Sep 17 00:00:00 2001
 From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
-Date: Sun, 13 Dec 2026 15:35:08 -0800
+Date: Sun, 13 Dec 2026 16:08:44 -0800
 Subject: [PATCH] dsv41 loop: confidence-gated looping, graduated depth,
- adaptive thresholds and the metric selector
+ adaptive thresholds, metric selector, mode rename
 
 ---
+ zig/src/core/lane_host.zig         |   4 +-
+ zig/src/core/lanes/engine_test.zig |   6 +-
+ zig/src/core/lanes/stream.zig      |  39 +-
  zig/src/families/dsv41/lanes.zig   | 891 ++++++++++++++++++++++++++++-
  zig/src/families/dsv41/loop.zig    | 504 +++++++++++++++-
  zig/src/families/dsv41/model.zig   |  68 ++-
  zig/src/families/dsv41/round.zig   |  41 +-
  zig/src/families/dsv41/weights.zig |   2 +-
- 5 files changed, 1470 insertions(+), 36 deletions(-)
+ zig/src/server/chat.zig            |  20 +-
+ 9 files changed, 1506 insertions(+), 69 deletions(-)
 
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index eb53f821b..445c79062 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -1205,8 +1205,8 @@ pub const LaneHost = struct {
+             .loop_policy = switch (r.loop_policy) {
+                 1 => .off,
+                 2 => .think_only,
+-                3 => .low_confidence,
+-                4 => .low_confidence_thinking_only,
++                3 => .confidence_threshold,
++                4 => .confidence_threshold_thinking_only,
+                 else => .always,
+             },
+             .call = if (r.call) |c| .{
+diff --git a/zig/src/core/lanes/engine_test.zig b/zig/src/core/lanes/engine_test.zig
+index a9ca60629..7d89a45a0 100644
+--- a/zig/src/core/lanes/engine_test.zig
++++ b/zig/src/core/lanes/engine_test.zig
+@@ -209,7 +209,7 @@ test "loop_policy wantsLoop follows always, off, and think_only across </think>
+ 
+     // the confidence policies name the requests the engine's confidence gate serves: they want the loop on
+     // every (thinking) request and batch with always / think_only, never in a group of their own (0139)
+-    var s_conf = try sm.Stream.init(gpa, .{ .id = "d", .prompt = &.{1}, .max_new = 10, .loop_policy = .low_confidence });
++    var s_conf = try sm.Stream.init(gpa, .{ .id = "d", .prompt = &.{1}, .max_new = 10, .loop_policy = .confidence_threshold });
+     defer s_conf.deinit(gpa);
+     try std.testing.expect(s_conf.wantsLoop());
+     try std.testing.expectEqual(@as(u8, 1), s_conf.loopGroup());
+@@ -220,7 +220,7 @@ test "loop_policy wantsLoop follows always, off, and think_only across </think>
+         .max_new = 10,
+         .think_close = &.{ 90, 91, 92 },
+         .think_end = 91,
+-        .loop_policy = .low_confidence_thinking_only,
++        .loop_policy = .confidence_threshold_thinking_only,
+     });
+     defer s_conf_think.deinit(gpa);
+     try std.testing.expect(s_conf_think.think_open);
+@@ -281,7 +281,7 @@ test "takeTurns segregates policy groups and a closed think block rejoins the fa
+         .max_new = 10,
+         .think_close = &.{ 90, 91, 92 },
+         .think_end = 91,
+-        .loop_policy = .low_confidence_thinking_only,
++        .loop_policy = .confidence_threshold_thinking_only,
+     });
+     defer s_conf.deinit(gpa);
+     try std.testing.expectEqual(@as(u8, 1), s_think.loopGroup());
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 3406c22f2..de7f2df5c 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -24,14 +24,14 @@ pub const Reason = enum {
+ 
+ pub const Mode = enum { pipe, drain, verify, exit };
+ 
+-/// Per-request recurrent-loop policy (0=always, 1=off, 2=think_only, 3=low_confidence,
+-/// 4=low_confidence_thinking_only). The confidence policies name the requests a TF_DS_LOOP=confidence-N gate
+-/// serves (Track-2A's margin, renamed); the engine gates every looping round alike, so low_confidence batches
+-/// with always and low_confidence_thinking_only with think_only (0139).
+-pub const LoopPolicy = enum(u8) { always = 0, off = 1, think_only = 2, low_confidence = 3, low_confidence_thinking_only = 4 };
++/// Per-request recurrent-loop policy (0=always, 1=off, 2=think_only, 3=confidence_threshold,
++/// 4=confidence_threshold_thinking_only). The confidence policies name the requests a TF_DS_LOOP=confidence-N gate
++/// serves (Track-2A's margin, renamed); the engine gates every looping round alike, so confidence_threshold batches
++/// with always and confidence_threshold_thinking_only with think_only (0139).
++pub const LoopPolicy = enum(u8) { always = 0, off = 1, think_only = 2, confidence_threshold = 3, confidence_threshold_thinking_only = 4 };
+ 
+ /// TF_DS_LOOP_MODE's mode families (0139): the effort a request grants the loop, and the confidence gate.
+-pub const LoopModeKind = enum { always, high_or_unset_effort, high_effort, medium_effort, low_effort, low_confidence };
++pub const LoopModeKind = enum { always, high_or_unset_effort, high_effort, medium_effort, low_effort, confidence_threshold };
+ 
+ /// TF_DS_LOOP_MODE's contract: the mode family it names, whether it loops only inside the think block, and
+ /// whether it is a confidence-gated mode (one that requires TF_DS_LOOP=confidence-N at startup).
+@@ -55,8 +55,8 @@ pub fn parseLoopMode(mode: []const u8) ?LoopMode {
+         .{ .name = "medium_effort_thinking_only", .kind = .medium_effort, .think_only = true, .gated = false },
+         .{ .name = "low_effort", .kind = .low_effort, .think_only = false, .gated = false },
+         .{ .name = "low_effort_thinking_only", .kind = .low_effort, .think_only = true, .gated = false },
+-        .{ .name = "low_confidence", .kind = .low_confidence, .think_only = false, .gated = true },
+-        .{ .name = "low_confidence_thinking_only", .kind = .low_confidence, .think_only = true, .gated = true },
++        .{ .name = "confidence_threshold", .kind = .confidence_threshold, .think_only = false, .gated = true },
++        .{ .name = "confidence_threshold_thinking_only", .kind = .confidence_threshold, .think_only = true, .gated = true },
+     };
+     for (modes) |m| {
+         if (std.mem.eql(u8, mode, m.name)) return .{ .kind = m.kind, .think_only = m.think_only, .gated = m.gated };
+@@ -317,7 +317,7 @@ pub const Stream = struct {
+             .think_budget = spec.think_budget,
+             .think_close = spec.think_close,
+             .think_end = spec.think_end,
+-            .think_open = spec.think_open orelse (spec.think_budget > 0 or ((spec.reasoning_loop_guard or spec.loop_policy == .think_only or spec.loop_policy == .low_confidence_thinking_only) and spec.think_end >= 0)),
++            .think_open = spec.think_open orelse (spec.think_budget > 0 or ((spec.reasoning_loop_guard or spec.loop_policy == .think_only or spec.loop_policy == .confidence_threshold_thinking_only) and spec.think_end >= 0)),
+             .reasoning_loop_guard = spec.reasoning_loop_guard,
+             .loop_policy = spec.loop_policy,
+             .chunks = spec.chunks,
+@@ -336,20 +336,20 @@ pub const Stream = struct {
+     /// Whether recurrent-depth looping (T >= 2) should run on prefill / full steps for this stream.
+     pub fn wantsLoop(s: *const Stream) bool {
+         return switch (s.loop_policy) {
+-            .always, .low_confidence => true,
++            .always, .confidence_threshold => true,
+             .off => false,
+-            .think_only, .low_confidence_thinking_only => s.think_open,
++            .think_only, .confidence_threshold_thinking_only => s.think_open,
+         };
+     }
+ 
+     /// Batch segregation key for takeTurns: 0 = fast T=1, 1 = full T>=2. A confidence policy gates the engine's
+-    /// rounds, not the batch: low_confidence groups with always, low_confidence_thinking_only with think_only
++    /// rounds, not the batch: confidence_threshold groups with always, confidence_threshold_thinking_only with think_only
+     /// (0139 dropped the old margin group 2).
+     pub fn loopGroup(s: *const Stream) u8 {
+         return switch (s.loop_policy) {
+             .off => 0,
+-            .always, .low_confidence => 1,
+-            .think_only, .low_confidence_thinking_only => if (s.think_open) 1 else 0,
++            .always, .confidence_threshold => 1,
++            .think_only, .confidence_threshold_thinking_only => if (s.think_open) 1 else 0,
+         };
+     }
+ 
+@@ -682,11 +682,11 @@ test "parseLoopMode names every TF_DS_LOOP_MODE and refuses the rest" {
+     const le = parseLoopMode("low_effort").?;
+     try std.testing.expectEqual(LoopModeKind.low_effort, le.kind);
+     // the confidence pair: gated, whole-turn and think-only
+-    const lc = parseLoopMode("low_confidence").?;
+-    try std.testing.expectEqual(LoopModeKind.low_confidence, lc.kind);
++    const lc = parseLoopMode("confidence_threshold").?;
++    try std.testing.expectEqual(LoopModeKind.confidence_threshold, lc.kind);
+     try std.testing.expect(!lc.think_only and lc.gated);
+-    const lct = parseLoopMode("low_confidence_thinking_only").?;
+-    try std.testing.expectEqual(LoopModeKind.low_confidence, lct.kind);
++    const lct = parseLoopMode("confidence_threshold_thinking_only").?;
++    try std.testing.expectEqual(LoopModeKind.confidence_threshold, lct.kind);
+     try std.testing.expect(lct.think_only and lct.gated);
+     // the pre-0139 names are gone: no silent fallback (startup rejects them)
+     try std.testing.expect(parseLoopMode("auto") == null);
+@@ -695,6 +695,9 @@ test "parseLoopMode names every TF_DS_LOOP_MODE and refuses the rest" {
+     try std.testing.expect(parseLoopMode("effort_think") == null);
+     try std.testing.expect(parseLoopMode("margin") == null);
+     try std.testing.expect(parseLoopMode("effort_margin") == null);
++    // the gated pair's pre-rework names are gone too: hard rename, no aliases
++    try std.testing.expect(parseLoopMode("low_confidence") == null);
++    try std.testing.expect(parseLoopMode("low_confidence_thinking_only") == null);
+     try std.testing.expect(parseLoopMode("bogus") == null);
+     try std.testing.expect(parseLoopMode("AUTO") == null);
+ }
 diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
 index 60a0f13e0..e155bc69f 100644
 --- a/zig/src/families/dsv41/lanes.zig
@@ -1063,7 +1210,7 @@ index 60a0f13e0..e155bc69f 100644
 +    try std.testing.expect(comp >= 0.0 and comp <= 1.0);
 +}
 diff --git a/zig/src/families/dsv41/loop.zig b/zig/src/families/dsv41/loop.zig
-index 8b3d06431..9888d60d6 100644
+index 8b3d06431..bb28f8cbd 100644
 --- a/zig/src/families/dsv41/loop.zig
 +++ b/zig/src/families/dsv41/loop.zig
 @@ -2,23 +2,60 @@
@@ -1117,7 +1264,7 @@ index 8b3d06431..9888d60d6 100644
 +//!                         startup here; needs TF_DS_LOOP >= 2 to matter). "" or "always" loops on every request.
 +//!                         The effort tiers gate by the request's reasoning effort and loop on the whole turn
 +//!                         ("high_or_unset_effort", "high_effort", "medium_effort", "low_effort") or only inside
-+//!                         the think block (the same names plus "_thinking_only"). "low_confidence" (plus
++//!                         the think block (the same names plus "_thinking_only"). "confidence_threshold" (plus
 +//!                         "_thinking_only") loops every thinking request and requires TF_DS_LOOP=confidence-N
 +//!                         (cross-checked here); which rounds replay is then the engine's confidence gate's call.
 +//!                         An unknown mode is a startup error; the pre-0139 names (auto, effort, think,
@@ -1569,8 +1716,8 @@ index 8b3d06431..9888d60d6 100644
 +        .{ .name = "medium_effort_thinking_only", .gated = false },
 +        .{ .name = "low_effort", .gated = false },
 +        .{ .name = "low_effort_thinking_only", .gated = false },
-+        .{ .name = "low_confidence", .gated = true },
-+        .{ .name = "low_confidence_thinking_only", .gated = true },
++        .{ .name = "confidence_threshold", .gated = true },
++        .{ .name = "confidence_threshold_thinking_only", .gated = true },
 +    };
 +    for (modes) |m| {
 +        setEnv("TF_DS_LOOP_MODE", m.name);
@@ -1579,16 +1726,16 @@ index 8b3d06431..9888d60d6 100644
 +        try std.testing.expectEqual(m.gated, cfg.mode.?.gated);
 +    }
 +    // the pre-0139 names are gone; anything else names no policy
-+    const gone = [_][]const u8{ "auto", "effort", "think", "effort_think", "margin", "effort_margin", "bogus", "ALWAYS", " always" };
++    const gone = [_][]const u8{ "auto", "effort", "think", "effort_think", "margin", "effort_margin", "low_confidence", "low_confidence_thinking_only", "bogus", "ALWAYS", " always" };
 +    for (gone) |name| {
 +        setEnv("TF_DS_LOOP_MODE", name);
 +        try std.testing.expectError(error.UnknownLoopMode, EnvConfig.fromEnv());
 +    }
 +    // cross-check while the loop is on: a confidence-gated mode needs TF_DS_LOOP=confidence-N
 +    setEnv("TF_DS_LOOP", "1");
-+    setEnv("TF_DS_LOOP_MODE", "low_confidence");
++    setEnv("TF_DS_LOOP_MODE", "confidence_threshold");
 +    try std.testing.expectError(error.LoopModeNeedsConfidence, EnvConfig.fromEnv());
-+    setEnv("TF_DS_LOOP_MODE", "low_confidence_thinking_only");
++    setEnv("TF_DS_LOOP_MODE", "confidence_threshold_thinking_only");
 +    try std.testing.expectError(error.LoopModeNeedsConfidence, EnvConfig.fromEnv());
 +    setEnv("TF_DS_LOOP", "confidence-1");
 +    const pair = try EnvConfig.fromEnv(); // the intended pair: gated mode + gated engine
@@ -1605,7 +1752,7 @@ index 8b3d06431..9888d60d6 100644
 +    try std.testing.expect(warned.conf_threshold_set);
 +    // with the loop off every mode is moot: no cross-check error
 +    setEnv("TF_DS_LOOP", null);
-+    setEnv("TF_DS_LOOP_MODE", "low_confidence");
++    setEnv("TF_DS_LOOP_MODE", "confidence_threshold");
 +    const moot = try EnvConfig.fromEnv();
 +    try std.testing.expect(!moot.enabled());
 +    try std.testing.expect(moot.mode != null);
@@ -1890,6 +2037,60 @@ index 2071d99d8..4f106286e 100644
      for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts, loop_on and i >= 24);
      if (dspark and c.dspark_block > 0) {
          const blocks = try gpa.alloc(Layer, c.draft_layers);
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 0ed87fdc4..0dc18074f 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -158,7 +158,7 @@ fn effortRank(effort: ?[]const u8) i32 {
+ }
+ 
+ /// Resolves the per-request loop_policy (lanes.stream.LoopPolicy's u8: 0=always, 1=off, 2=think_only,
+-/// 3=low_confidence, 4=low_confidence_thinking_only) from TF_DS_LOOP_MODE. Startup has already refused a
++/// 3=confidence_threshold, 4=confidence_threshold_thinking_only) from TF_DS_LOOP_MODE. Startup has already refused a
+ /// mode string that names nothing (loop.zig's fromEnv validates at load), so an unknown mode here resolves
+ /// defensively to off. The confidence modes loop every thinking request; the engine's confidence gate
+ /// (TF_DS_LOOP=confidence-N) decides each round's depth, not this policy.
+@@ -176,16 +176,16 @@ fn resolveLoopPolicy(thinking: bool, effort: ?[]const u8) u8 {
+         .high_effort => effortRank(effort) >= 4,
+         .medium_effort => effortRank(effort) >= 3,
+         .low_effort => effortRank(effort) >= 2,
+-        .low_confidence => true,
++        .confidence_threshold => true,
+     };
+     if (!on) return @intFromEnum(api.LoopPolicy.off);
+     // 0147 review fix: the confidence-gated think-scope pair is its own policy (4 = confidence_think);
+-    // short-circuiting on think_only alone made low_confidence_thinking_only log as plain "think"
+-    if (lm.think_only) return if (lm.kind == .low_confidence)
+-        @intFromEnum(api.LoopPolicy.low_confidence_thinking_only)
++    // short-circuiting on think_only alone made confidence_threshold_thinking_only log as plain "think"
++    if (lm.think_only) return if (lm.kind == .confidence_threshold)
++        @intFromEnum(api.LoopPolicy.confidence_threshold_thinking_only)
+     else
+         @intFromEnum(api.LoopPolicy.think_only);
+-    return if (lm.kind == .low_confidence) @intFromEnum(api.LoopPolicy.low_confidence) else @intFromEnum(api.LoopPolicy.always);
++    return if (lm.kind == .confidence_threshold) @intFromEnum(api.LoopPolicy.confidence_threshold) else @intFromEnum(api.LoopPolicy.always);
+ }
+ 
+ fn loopPolicyLabel(p: u8) []const u8 {
+@@ -992,14 +992,14 @@ test "TF_DS_LOOP_MODE resolves every documented loop-policy mode" {
+     // an unrecognized effort string ranks below every tier (it is not "unset" either)
+     setEnv("TF_DS_LOOP_MODE", "low_effort");
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "ultra"));
+-    // "low_confidence" (the old margin): every thinking request loops, engine-gated; the effort gate is gone
+-    setEnv("TF_DS_LOOP_MODE", "low_confidence");
++    // "confidence_threshold" (the old margin): every thinking request loops, engine-gated; the effort gate is gone
++    setEnv("TF_DS_LOOP_MODE", "confidence_threshold");
+     try std.testing.expectEqual(@as(u8, 3), resolveLoopPolicy(true, "high"));
+     try std.testing.expectEqual(@as(u8, 3), resolveLoopPolicy(true, "low"));
+     try std.testing.expectEqual(@as(u8, 3), resolveLoopPolicy(true, null));
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "high"));
+-    // "low_confidence_thinking_only": the think-scope pair
+-    setEnv("TF_DS_LOOP_MODE", "low_confidence_thinking_only");
++    // "confidence_threshold_thinking_only": the think-scope pair
++    setEnv("TF_DS_LOOP_MODE", "confidence_threshold_thinking_only");
+     try std.testing.expectEqual(@as(u8, 4), resolveLoopPolicy(true, "low"));
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "low"));
+     // an unknown mode resolves defensively to off (startup refuses it first); the match is exact
 -- 
 2.56.1
 
