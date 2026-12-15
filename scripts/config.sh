@@ -108,6 +108,9 @@ IMAGE="${IMAGE:-tensorfold-dsv41:$TAG_BASE-$(image_hash)}"
 GHCR_IMAGE="${GHCR_IMAGE:-ghcr.io/miaai-lab/deepseek-v4.1-flash-1017-2x-dgx-sparks-tensorfold}"
 IMAGE_TAG="${IMAGE_TAG:-}"
 IMAGE_DIGEST="${IMAGE_DIGEST:-}"
+PULL="${PULL:-1}"                     # the network-fetch gate: 1 pulls the published image when its hash tag exists and
+                                      # fetches the optional artifacts prepare.sh can fetch (the recurrent-loop adapter);
+                                      # 0 builds the image locally and fetches nothing optional
 prebuilt_image() {
   local tag="${TAG_BASE}-$(image_hash)"
   if [[ "$tag" == "$IMAGE_TAG" && -n "$IMAGE_DIGEST" ]]; then echo "$GHCR_IMAGE@$IMAGE_DIGEST"; else echo "$GHCR_IMAGE:$tag"; fi
@@ -133,7 +136,7 @@ PARALLEL="${PARALLEL:-4}"              # requests at once (the engine's streams,
 ROUND_ROWS="${ROUND_ROWS:-}"           # empty or 16: the pinned kit only has row kernels through 16 (issue #23)
 MAX_TOKENS="${MAX_TOKENS:-32768}"      # a reply's budget when a request sets none
 # Opt-in verbatim reasoning-loop mitigation; closes reasoning and continues the reply.
-LOOP_GUARD="${LOOP_GUARD:-0}"
+REASONING_LOOP_GUARD="${REASONING_LOOP_GUARD:-0}"
 THINKING="${THINKING:-1}"              # think first unless a request turns it off
 # The reasoning effort when a request names none: low, medium, high or xhigh (empty: the chat template's default)
 REASONING_EFFORT="${REASONING_EFFORT:-}"
@@ -195,6 +198,26 @@ STEP_AHEAD="${STEP_AHEAD:-0}"
 # that covers its prompt (+ TF_DS_DYNAMIC_YARN_RESERVE, 16384), up to the checkpoint's 16, for its whole life; kept
 # states and spill points are per factor. TF_DS_DYNAMIC_YARN on both ranks (they must agree). 0: off (bit-identical).
 DYNAMIC_YARN="${DYNAMIC_YARN:-0}"
+
+# ---------------------------------------------------------------- the recurrent loop (zig/patches/0139 and later)
+# The shipped defaults: the loop is off. When a setup turns it on, the pairing the design receipts use for
+# r5a-000300 (T=2, omega 0.15, ref prev) with the conversation-outlier confidence gate and the top-1 metric;
+# TF_DS_LOOP_DIR is the container path of the adapter prepare.sh fetches under the PULL gate and while the loop is
+# on (loop off: nothing is fetched). The engine parses
+# TF_DS_LOOP, TF_DS_LOOP_MODE, TF_DS_LOOP_CONFIDENCE_THRESHOLD, TF_DS_LOOP_CONFIDENCE_METRIC and
+# TF_DS_LOOP_CONFIDENCE_DEBUG strictly at startup (0139); CD_OMEGA and CD_REF stay lenient (omega falls back to 0,
+# ref to prev). With TF_DS_LOOP=0 all of them are moot. These must be EXPORTED: start.sh forwards only exported
+# TF_DS_* to the containers (its generic env pass), so a plain assignment here would never reach either rank.
+TF_DS_LOOP="${TF_DS_LOOP:-0}"
+TF_DS_LOOP_MODE="${TF_DS_LOOP_MODE:-confidence_threshold_thinking_only}"
+TF_DS_LOOP_CONFIDENCE_THRESHOLD="${TF_DS_LOOP_CONFIDENCE_THRESHOLD:-conversation_outlier}"
+TF_DS_LOOP_CONFIDENCE_METRIC="${TF_DS_LOOP_CONFIDENCE_METRIC:-top1}"
+TF_DS_LOOP_CD_OMEGA="${TF_DS_LOOP_CD_OMEGA:-0.15}"
+TF_DS_LOOP_CD_REF="${TF_DS_LOOP_CD_REF:-prev}"
+TF_DS_LOOP_DIR="${TF_DS_LOOP_DIR:-/hf/dsv41-loop-adapters/r5a-000300}"
+export TF_DS_LOOP TF_DS_LOOP_MODE TF_DS_LOOP_CONFIDENCE_THRESHOLD TF_DS_LOOP_CONFIDENCE_METRIC TF_DS_LOOP_CD_OMEGA TF_DS_LOOP_CD_REF TF_DS_LOOP_DIR
+LOOP_ADAPTER_ID="${LOOP_ADAPTER_ID:-sliderforthewin/Looped-DeepSeek-V4.1-Flash}"
+LOOP_ADAPTER_REVISION="${LOOP_ADAPTER_REVISION:-051c1fc10cc57c3e1d75897763baddb9cf25f196}"
 
 # ---------------------------------------------------------------- files
 HF_CACHE="${HF_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}}"

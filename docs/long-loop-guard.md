@@ -10,8 +10,8 @@ Only integration into the older stream lifecycle is adapted.
 
 ## Configuration
 
-Set `LOOP_GUARD=1` in `scripts/local.sh`. Default `0` leaves the existing behavior
-unchanged. This passes `--loop-guard` to the head; it does not impose a thinking
+Set `REASONING_LOOP_GUARD=1` in `scripts/local.sh`. Default `0` leaves the existing behavior
+unchanged. This passes `--reasoning-loop-guard` to the head; it does not impose a thinking
 budget, remove reasoning history, change client compaction or enable stop-only
 behavior. Existing periods 1 through 8 detection stays in place; long verbatim
 cycles gain the upstream indexed detector. The index is allocated/reserved
@@ -52,4 +52,4 @@ comparison, resumed/concurrent checks and headroom at upstream default context/
 concurrency. Existing production was not interrupted for PR preparation. Private
 conversation captures are not included; detector tests use synthetic token IDs.
 
-After changing `LOOP_GUARD`, use `./start.sh restart` to apply it to an existing pair; a running pair is not reconfigured in place.
+After changing `REASONING_LOOP_GUARD`, use `./start.sh restart` to apply it to an existing pair; a running pair is not reconfigured in place.

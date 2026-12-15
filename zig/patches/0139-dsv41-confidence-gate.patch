@@ -1,0 +1,2104 @@
+From 33572e42135f8efd70d82735353c74b8b883b691 Mon Sep 17 00:00:00 2001
+From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 16:08:44 -0800
+Subject: [PATCH] dsv41 loop: confidence-gated looping, graduated depth,
+ adaptive thresholds, metric selector, mode rename
+
+---
+ zig/src/core/lane_host.zig         |   4 +-
+ zig/src/core/lanes/engine_test.zig |   6 +-
+ zig/src/core/lanes/stream.zig      |  39 +-
+ zig/src/families/dsv41/lanes.zig   | 899 ++++++++++++++++++++++++++++-
+ zig/src/families/dsv41/loop.zig    | 504 +++++++++++++++-
+ zig/src/families/dsv41/model.zig   |  68 ++-
+ zig/src/families/dsv41/round.zig   |  41 +-
+ zig/src/families/dsv41/weights.zig |   2 +-
+ zig/src/server/chat.zig            |  20 +-
+ 9 files changed, 1514 insertions(+), 69 deletions(-)
+
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index eb53f821b..445c79062 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -1205,8 +1205,8 @@ pub const LaneHost = struct {
+             .loop_policy = switch (r.loop_policy) {
+                 1 => .off,
+                 2 => .think_only,
+-                3 => .low_confidence,
+-                4 => .low_confidence_thinking_only,
++                3 => .confidence_threshold,
++                4 => .confidence_threshold_thinking_only,
+                 else => .always,
+             },
+             .call = if (r.call) |c| .{
+diff --git a/zig/src/core/lanes/engine_test.zig b/zig/src/core/lanes/engine_test.zig
+index a9ca60629..7d89a45a0 100644
+--- a/zig/src/core/lanes/engine_test.zig
++++ b/zig/src/core/lanes/engine_test.zig
+@@ -209,7 +209,7 @@ test "loop_policy wantsLoop follows always, off, and think_only across </think>
+ 
+     // the confidence policies name the requests the engine's confidence gate serves: they want the loop on
+     // every (thinking) request and batch with always / think_only, never in a group of their own (0139)
+-    var s_conf = try sm.Stream.init(gpa, .{ .id = "d", .prompt = &.{1}, .max_new = 10, .loop_policy = .low_confidence });
++    var s_conf = try sm.Stream.init(gpa, .{ .id = "d", .prompt = &.{1}, .max_new = 10, .loop_policy = .confidence_threshold });
+     defer s_conf.deinit(gpa);
+     try std.testing.expect(s_conf.wantsLoop());
+     try std.testing.expectEqual(@as(u8, 1), s_conf.loopGroup());
+@@ -220,7 +220,7 @@ test "loop_policy wantsLoop follows always, off, and think_only across </think>
+         .max_new = 10,
+         .think_close = &.{ 90, 91, 92 },
+         .think_end = 91,
+-        .loop_policy = .low_confidence_thinking_only,
++        .loop_policy = .confidence_threshold_thinking_only,
+     });
+     defer s_conf_think.deinit(gpa);
+     try std.testing.expect(s_conf_think.think_open);
+@@ -281,7 +281,7 @@ test "takeTurns segregates policy groups and a closed think block rejoins the fa
+         .max_new = 10,
+         .think_close = &.{ 90, 91, 92 },
+         .think_end = 91,
+-        .loop_policy = .low_confidence_thinking_only,
++        .loop_policy = .confidence_threshold_thinking_only,
+     });
+     defer s_conf.deinit(gpa);
+     try std.testing.expectEqual(@as(u8, 1), s_think.loopGroup());
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 3406c22f2..de7f2df5c 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -24,14 +24,14 @@ pub const Reason = enum {
+ 
+ pub const Mode = enum { pipe, drain, verify, exit };
+ 
+-/// Per-request recurrent-loop policy (0=always, 1=off, 2=think_only, 3=low_confidence,
+-/// 4=low_confidence_thinking_only). The confidence policies name the requests a TF_DS_LOOP=confidence-N gate
+-/// serves (Track-2A's margin, renamed); the engine gates every looping round alike, so low_confidence batches
+-/// with always and low_confidence_thinking_only with think_only (0139).
+-pub const LoopPolicy = enum(u8) { always = 0, off = 1, think_only = 2, low_confidence = 3, low_confidence_thinking_only = 4 };
++/// Per-request recurrent-loop policy (0=always, 1=off, 2=think_only, 3=confidence_threshold,
++/// 4=confidence_threshold_thinking_only). The confidence policies name the requests a TF_DS_LOOP=confidence-N gate
++/// serves (Track-2A's margin, renamed); the engine gates every looping round alike, so confidence_threshold batches
++/// with always and confidence_threshold_thinking_only with think_only (0139).
++pub const LoopPolicy = enum(u8) { always = 0, off = 1, think_only = 2, confidence_threshold = 3, confidence_threshold_thinking_only = 4 };
+ 
+ /// TF_DS_LOOP_MODE's mode families (0139): the effort a request grants the loop, and the confidence gate.
+-pub const LoopModeKind = enum { always, high_or_unset_effort, high_effort, medium_effort, low_effort, low_confidence };
++pub const LoopModeKind = enum { always, high_or_unset_effort, high_effort, medium_effort, low_effort, confidence_threshold };
+ 
+ /// TF_DS_LOOP_MODE's contract: the mode family it names, whether it loops only inside the think block, and
+ /// whether it is a confidence-gated mode (one that requires TF_DS_LOOP=confidence-N at startup).
+@@ -55,8 +55,8 @@ pub fn parseLoopMode(mode: []const u8) ?LoopMode {
+         .{ .name = "medium_effort_thinking_only", .kind = .medium_effort, .think_only = true, .gated = false },
+         .{ .name = "low_effort", .kind = .low_effort, .think_only = false, .gated = false },
+         .{ .name = "low_effort_thinking_only", .kind = .low_effort, .think_only = true, .gated = false },
+-        .{ .name = "low_confidence", .kind = .low_confidence, .think_only = false, .gated = true },
+-        .{ .name = "low_confidence_thinking_only", .kind = .low_confidence, .think_only = true, .gated = true },
++        .{ .name = "confidence_threshold", .kind = .confidence_threshold, .think_only = false, .gated = true },
++        .{ .name = "confidence_threshold_thinking_only", .kind = .confidence_threshold, .think_only = true, .gated = true },
+     };
+     for (modes) |m| {
+         if (std.mem.eql(u8, mode, m.name)) return .{ .kind = m.kind, .think_only = m.think_only, .gated = m.gated };
+@@ -317,7 +317,7 @@ pub const Stream = struct {
+             .think_budget = spec.think_budget,
+             .think_close = spec.think_close,
+             .think_end = spec.think_end,
+-            .think_open = spec.think_open orelse (spec.think_budget > 0 or ((spec.reasoning_loop_guard or spec.loop_policy == .think_only or spec.loop_policy == .low_confidence_thinking_only) and spec.think_end >= 0)),
++            .think_open = spec.think_open orelse (spec.think_budget > 0 or ((spec.reasoning_loop_guard or spec.loop_policy == .think_only or spec.loop_policy == .confidence_threshold_thinking_only) and spec.think_end >= 0)),
+             .reasoning_loop_guard = spec.reasoning_loop_guard,
+             .loop_policy = spec.loop_policy,
+             .chunks = spec.chunks,
+@@ -336,20 +336,20 @@ pub const Stream = struct {
+     /// Whether recurrent-depth looping (T >= 2) should run on prefill / full steps for this stream.
+     pub fn wantsLoop(s: *const Stream) bool {
+         return switch (s.loop_policy) {
+-            .always, .low_confidence => true,
++            .always, .confidence_threshold => true,
+             .off => false,
+-            .think_only, .low_confidence_thinking_only => s.think_open,
++            .think_only, .confidence_threshold_thinking_only => s.think_open,
+         };
+     }
+ 
+     /// Batch segregation key for takeTurns: 0 = fast T=1, 1 = full T>=2. A confidence policy gates the engine's
+-    /// rounds, not the batch: low_confidence groups with always, low_confidence_thinking_only with think_only
++    /// rounds, not the batch: confidence_threshold groups with always, confidence_threshold_thinking_only with think_only
+     /// (0139 dropped the old margin group 2).
+     pub fn loopGroup(s: *const Stream) u8 {
+         return switch (s.loop_policy) {
+             .off => 0,
+-            .always, .low_confidence => 1,
+-            .think_only, .low_confidence_thinking_only => if (s.think_open) 1 else 0,
++            .always, .confidence_threshold => 1,
++            .think_only, .confidence_threshold_thinking_only => if (s.think_open) 1 else 0,
+         };
+     }
+ 
+@@ -682,11 +682,11 @@ test "parseLoopMode names every TF_DS_LOOP_MODE and refuses the rest" {
+     const le = parseLoopMode("low_effort").?;
+     try std.testing.expectEqual(LoopModeKind.low_effort, le.kind);
+     // the confidence pair: gated, whole-turn and think-only
+-    const lc = parseLoopMode("low_confidence").?;
+-    try std.testing.expectEqual(LoopModeKind.low_confidence, lc.kind);
++    const lc = parseLoopMode("confidence_threshold").?;
++    try std.testing.expectEqual(LoopModeKind.confidence_threshold, lc.kind);
+     try std.testing.expect(!lc.think_only and lc.gated);
+-    const lct = parseLoopMode("low_confidence_thinking_only").?;
+-    try std.testing.expectEqual(LoopModeKind.low_confidence, lct.kind);
++    const lct = parseLoopMode("confidence_threshold_thinking_only").?;
++    try std.testing.expectEqual(LoopModeKind.confidence_threshold, lct.kind);
+     try std.testing.expect(lct.think_only and lct.gated);
+     // the pre-0139 names are gone: no silent fallback (startup rejects them)
+     try std.testing.expect(parseLoopMode("auto") == null);
+@@ -695,6 +695,9 @@ test "parseLoopMode names every TF_DS_LOOP_MODE and refuses the rest" {
+     try std.testing.expect(parseLoopMode("effort_think") == null);
+     try std.testing.expect(parseLoopMode("margin") == null);
+     try std.testing.expect(parseLoopMode("effort_margin") == null);
++    // the gated pair's pre-rework names are gone too: hard rename, no aliases
++    try std.testing.expect(parseLoopMode("low_confidence") == null);
++    try std.testing.expect(parseLoopMode("low_confidence_thinking_only") == null);
+     try std.testing.expect(parseLoopMode("bogus") == null);
+     try std.testing.expect(parseLoopMode("AUTO") == null);
+ }
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 60a0f13e0..854919e1d 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -66,7 +66,9 @@ pub var logits_sha = false;
+ /// notes of round 2, is gone: a frame of it is BadFrame.) fill_slice (TF_DS_PREFILL_SLICE) is 13: layers [lo, hi) of a
+ /// chunk (SliceFrame). pass_keyed (TF_DS_T26_KEYED_DRAFT) is 14: a drafter pass with keyed noise. head_fallback
+ /// (TF_DS_FAST_HEAD) is 15: a round's merged local top-K did not resolve, and both ranks finish the full head.
+-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, fill_slice = 13, pass_keyed = 14, head_fallback = 15 };
++/// confidence_step (TF_DS_LOOP's confidence gate) is 16: rank 0 probed a looping round at T=1 and tells the follower
++/// to replay it at full depth (a row's confidence fell below the threshold) or to skip it and mirror the pass rings.
++pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, fill_slice = 13, pass_keyed = 14, head_fallback = 15, confidence_step = 16 };
+ 
+ comptime {
+     std.debug.assert(@backingInt(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
+@@ -436,6 +438,35 @@ pub fn parseCalWeight(text: []const u8) !f64 {
+ 
+ /// A stream's place in the pool and the drafts it holds; TF_DS_KV_SHARD: its planner stream, part and generation
+ /// (parts.zig's Live), and whether its first decode round ran (planDecode).
++/// 0143: TF_DS_LOOP_CONFIDENCE_THRESHOLD=request_average — the gate's floor is the request's (stream's)
++/// rolling-average probe confidence instead of a static number: an EMA seeded at 0.80 (a reasonable prior
++/// before the request has spoken), updated once per gated round with that round's mean probe confidence.
++/// alpha 0.05 gives the average roughly 40 rounds of memory. Both ranks run the same updates over the same
++/// rounds, so their EMAs stay identical (the decision is broadcast regardless).
++/// 0144: TF_DS_LOOP_CONFIDENCE_THRESHOLD=request_outlier — the floor is the same rolling mean minus K sigmas
++/// of a companion variance EMA (seeded at 0.01, the same alpha): only rounds holding an abnormally
++/// low-confidence row (below mean - K*sigma of the request's own round-confidence spread) replay.
++const conf_ema_seed: f64 = 0.80;
++const conf_ema_alpha: f64 = 0.05;
++const conf_var_seed: f64 = 0.01; // 0144: the variance EMA's seed — a ~0.1-sigma round-mean spread before the context has spoken
++const conf_outlier_sigma: f64 = 2.0; // 0144: K — the outlier floor sits K sigmas below the rolling mean
++
++/// 0145: conversation_average / conversation_outlier — the rolling confidence state a CONVERSATION carries across its
++/// turns. Unlike the per-request Lane EMAs (conf_ema/conf_var_ema), which reset every request, this is keyed by the
++/// conversation's group (Stream.group ← the host's job.join.group) and persists for every turn that joins it, so the
++/// floor reflects "the active context" the user is in, not one request. Seeded per conversation on its first gated
++/// round (the same 0.80 / 0.01 seeds), folded identically (emaStep, and the variance EMA for the outlier), and reaped
++/// once the conversation has been idle for conv_evict_rounds gated rounds.
++const ConvConf = struct {
++    ema: f64 = conf_ema_seed,
++    ema_n: u32 = 0,
++    var_ema: f64 = conf_var_seed,
++    last_clock: u64 = 0, // the conv_clock of its last gated round (reapConvConf's idle measure)
++};
++
++const conv_conf_cap: usize = 512; // reap once the store holds more conversations than this
++const conv_evict_rounds: u64 = 16384; // a conversation idle this many gated rounds is reaped (bounds the store)
++
+ const Lane = struct {
+     slot: usize,
+     base: usize,
+@@ -450,6 +481,10 @@ const Lane = struct {
+     nheld: usize = 0,
+     gap: u64 = 0, // 0132: its conversation's longest return gap (returnGap; the states it keeps inherit it)
+     tail: u64 = 0, // 0132: the newest state it kept (that state alone continues its conversation: Snap.tail)
++    group: u64 = 0, // the conversation this stream's request joins (Stream.group; 0: none) — the conversation_* confidence gate's EMA key
++    conf_ema: f64 = conf_ema_seed, // 0143: the request's rolling-average probe confidence (request_average's floor; seeded per stream, updated per gated round)
++    conf_ema_n: u32 = 0, // 0143: how many gated rounds updated conf_ema (0: the seed, untouched)
++    conf_var_ema: f64 = conf_var_seed, // 0144: the request's rolling variance of round-mean probe confidence (request_outlier's sigma^2; seeded per stream, updated per gated round)
+ };
+ 
+ extern "c" fn exp(x: f64) f64;
+@@ -563,6 +598,30 @@ pub const Lanes = struct {
+     cal_log: u32 = 0, // TF_DS_T25_CAL_LOG: every n-th calibrated verify of a stream prints to stderr (0: off)
+     no_copies: bool = false, // TF_DS_NO_COPIES=1: a drafted stream proposes no suffix-lookup copy windows
+     evict_order: EvictOrder = .due, // TF_DS_EVICT_ORDER (0132): the kept states' victims' order (rank 0's placements)
++    conf_skips: u64 = 0, // TF_DS_LOOP's confidence gate (Track-2A): rounds skipped at T=1 (every row confident)
++    conf_replays: u64 = 0, //   ...and rounds replayed at full depth (a row's top-1 fell below the threshold)
++    conf_depth_hist: [loop_mod.max_depth]u64 = @splat(0), // 0147: gated rounds by graduated depth (0 = skip, k = k extra passes ran)
++    // 0142: the gate's confidence metrics (TF_DS_LOOP_CONFIDENCE_DEBUG's aggregates, every 256 rounds): the
++    // replayed rounds' post-loop confidences (the drawn tokens' actual confidence), their delta over the probe
++    // confidences (did looping raise confidence at all), and each loop pass's core-exit probe curve
++    conf_post_sum: f64 = 0,
++    conf_post_n: u64 = 0,
++    conf_delta_sum: f64 = 0,
++    conf_delta_n: u64 = 0,
++    conf_rows_up: u64 = 0,
++    conf_pass_sum: [loop_mod.max_depth]f64 = @splat(0),
++    conf_pass_n: [loop_mod.max_depth]u64 = @splat(0),
++    conf_pass_min: [loop_mod.max_depth]f64 = @splat(std.math.inf(f64)),
++    // 0145 (3b): distribution-shape aggregates alongside the top-1 curve — each pass's mean top1-top2 probability
++    // margin and mean normalized softmax entropy. top-1 saturates near 1.0 for many rows; these show whether the
++    // loop SHARPENS the distribution where top-1 hides it. Counted against conf_pass_n.
++    conf_pass_margin_sum: [loop_mod.max_depth]f64 = @splat(0),
++    conf_pass_entropy_sum: [loop_mod.max_depth]f64 = @splat(0),
++    // 0145: conversation_average / conversation_outlier — the per-conversation rolling confidence state, keyed by the
++    // stream's conversation group (Stream.group). Unlike the Lane EMAs (per request), these persist across a
++    // conversation's turns. conv_clock is the gated-round counter they age against (reapConvConf).
++    conv_conf: std.AutoHashMapUnmanaged(u64, ConvConf) = .empty,
++    conv_clock: u64 = 0,
+     rows: redraw.Rows = .{}, // the logits rows a redraw may read (structured output)
+     drawn: [ring]u32 = undefined,
+     next: u64 = 0,
+@@ -627,6 +686,7 @@ pub const Lanes = struct {
+         if (self.rw) |l| self.gpa.destroy(l); // (after the tier and the planner that borrowed it)
+         self.rw = null;
+         self.streams.deinit(self.gpa);
++        self.conv_conf.deinit(self.gpa);
+         for (&self.seqs) |*q| q.deinit(self.gpa);
+         self.wire.deinit(self.gpa);
+     }
+@@ -1277,7 +1337,7 @@ pub const Lanes = struct {
+         // the rows this stream writes are no other kept state's
+         if (parted == null) self.staleOver(if (kept != null and !moved) base + kept.?.at else base, base + size, kept);
+         const gap = self.returnGap(prev, kept, m.now());
+-        try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .id = if (parted) |pp| pp.id else 0, .part = if (parted) |pp| pp.part else 0, .gen = if (parted) |pp| pp.gen else 0, .gap = gap });
++        try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .id = if (parted) |pp| pp.id else 0, .part = if (parted) |pp| pp.part else 0, .gen = if (parted) |pp| pp.gen else 0, .gap = gap, .group = s.group });
+         self.used[slot] = true;
+         errdefer {
+             _ = self.streams.remove(s);
+@@ -1424,6 +1484,13 @@ pub const Lanes = struct {
+         try self.roundWins(windows, &ids, &wins);
+         var round_loop = m.loop != null;
+         for (windows) |w| round_loop = round_loop and w.stream.wantsLoop();
++        // TF_DS_LOOP's confidence gate (Track-2A, ported from Mikehutu 0070): with TF_DS_LOOP=confidence-N the
++        // round probes at T=1 first, and its rows' top-1 probabilities decide: any row below
++        // TF_DS_LOOP_CONFIDENCE_THRESHOLD replays the round at full depth; a confident round skips the extra
++        // passes and mirrors the pass rings from the base ring's state (Model.mirrorPassRings).
++        const gated = m.loop != null and m.loop.?.cfg.gated;
++        const gate_probe = gated and round_loop;
++        const wire_loop = round_loop and !gate_probe; // the probe runs stock; the follower replays on the gate's word
+         // TF_DS_FAST_HEAD: the path and the candidate bound read the windows alone, so they are known before the
+         // round: the frame carries the head's mode and both ranks pack their half-vocab top-K instead of gathering
+         // the full logits.
+@@ -1432,7 +1499,7 @@ pub const Lanes = struct {
+         const path = rules.path(m.ops.draw_rows != null);
+         // 0123: a host draw reads the GPU's top candidates (R*count values+ids) instead of R*vocab logits, unless a
+         // stream's top_k leaves no room for the margin or a row reports a fallback flag (NaN or >256 ties at the k-th)
+-        var gpu_topk = path == .host_draw;
++        var gpu_topk = path == .host_draw and !gate_probe;
+         var max_cand: usize = 0;
+         var max_top_k: usize = 0;
+         if (gpu_topk) {
+@@ -1449,14 +1516,14 @@ pub const Lanes = struct {
+         // id as the device's argmax breaks them); a sampled host round packs 0123's bound, even and <= 64, per rank
+         // (the merged top-k_pack covers every stream's top_k, so its top_k/top_p/min_p draw is the 0123 path's); the
+         // device-draw path and the 2D split keep the full logits.
+-        const fast_head_k: u8 = if (m.fast_head_opt and m.eng.two == null and m.world == 2 and path != .device_draw)
++        const fast_head_k: u8 = if (gate_probe) 0 else if (m.fast_head_opt and m.eng.two == null and m.world == 2 and path != .device_draw)
+             (if (path == .greedy) 1 else if (gpu_topk and max_top_k > 0) @intCast(@min(64, (max_top_k + 1) & ~@as(usize, 1))) else 0)
+         else
+             0;
+         const t0 = m.now();
+         if (try self.begin(.verify)) {
+             try self.wire.int(gpa, u32, @intCast(windows.len));
+-            try self.wire.int(gpa, u8, @intFromBool(round_loop));
++            try self.wire.int(gpa, u8, @intFromBool(wire_loop));
+             try self.wire.int(gpa, u8, fast_head_k);
+             for (wins[0..windows.len]) |w| try writeWin(&self.wire, gpa, w, self.kv != null);
+             try self.flush();
+@@ -1464,13 +1531,13 @@ pub const Lanes = struct {
+         const t1 = m.now();
+         if (self.spill) |t| for (wins[0..windows.len]) |w| t.bump(w.base + w.start, w.base + w.start + w.ids.len);
+         const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+-        try m.verifyMode(rows, self.built.absorb[0..windows.len], round_loop, fast_head_k);
++        try m.verifyMode(rows, self.built.absorb[0..windows.len], wire_loop, fast_head_k);
+         const t2 = m.now();
+         const n_rows = rows.ids.len;
+         // every row greedy: the device's argmax (R tokens back); every sampled row one the kernel reproduces and
+         // TF_DS_T27_DEVICE_DRAW on: the device's draw (R tokens back); else the round's candidates or the logits
+         var draw_tab: [round.max_rows]ops.DrawRow = undefined;
+-        if (path == .device_draw) {
++        if (path == .device_draw and !gate_probe) {
+             @memset(draw_tab[0..n_rows], .{ .seed = 0, .temp = 0, .top_p = 0, .min_p = 0, .pos = 0, .top_k = 0 });
+             for (windows, 0..) |w, k| {
+                 const sm = w.stream.sampling orelse continue;
+@@ -1483,7 +1550,9 @@ pub const Lanes = struct {
+         var tokens: []const u32 = &.{};
+         var topc: ?Model.TopCandidates = null;
+         var logits: []const f32 = &.{};
+-        if (fast_head_k > 0) {
++        if (gate_probe) {
++            logits = try m.roundLogits(n_rows); // the gate reads every row's full top-1 probability
++        } else if (fast_head_k > 0) {
+             topc = try m.roundFastHeadTopK(n_rows, if (path == .greedy) 1 else @as(usize, fast_head_k));
+             if (topc == null) {
+                 // a row's pack did not resolve (NaN or too many ties at the k-th value): this rank fills the full
+@@ -1509,7 +1578,7 @@ pub const Lanes = struct {
+             } else logits = try m.roundLogits(n_rows);
+         }
+         if (m.ringFailed()) return error.RingFailed; // (robustness: a graph's collect gave up on a dead peer's flags)
+-        self.rows = .{ .count = windows.len, .greedy = path != .host_draw };
++        self.rows = .{ .count = windows.len, .greedy = path != .host_draw and !gate_probe }; // a gate probe draws on the host from the logits it fetched
+         for (windows, 0..) |w, k| self.rows.streams[k] = w.stream;
+         const t3 = m.now();
+         defer if (self.prof) |*p| {
+@@ -1523,6 +1592,357 @@ pub const Lanes = struct {
+             p.rows += rows.ids.len;
+         };
+         const V = m.vocab;
++        if (gate_probe) {
++            // the gate's decision goes out before either branch runs, so both ranks agree on the round's fate
++            const cfg = m.loop.?.cfg;
++            const conf_dbg = cfg.conf_debug;
++            if (cfg.state_hash) {
++                // the isolation facility for gate trajectory divergence: each window's host-side state identity
++                // (slot, extent, conversation group, rows), so two lifetimes' first gated rounds can be compared
++                // component by component
++                for (windows, 0..) |w, k| {
++                    std.log.info("state hash: slot={d} base={d} end={d} start={d} group={d} ids={d}", .{ wins[k].slot, wins[k].base, wins[k].end, wins[k].start, w.stream.group, wins[k].ids.len });
++                }
++            }
++            self.conv_clock += 1; // 0145: the gated-round counter the conversation EMAs age against (reapConvConf)
++            // a round's row confidences in row order; the diagnostics read every row, the production path
++            // stops at the first low one (gateStats' full_scan)
++            var confs: [round.max_rows]f64 = undefined;
++            std.debug.assert(n_rows <= round.max_rows);
++            // 0147: the gate's row confidence under the configured metric (TF_DS_LOOP_CONFIDENCE_METRIC): top-1
++            // saturates near 1.0 for many rows; margin / 1-entropy / composite keep resolving the distribution's
++            // shape where top-1 cannot. The threshold, the EMAs and the graduated depth all read this.
++            for (0..n_rows) |i| confs[i] = rowCert(logits[i * V ..][0..V], cfg.conf_metric);
++            // 0143: the rows' taus — the static threshold, or each row's stream rolling average
++            // (request_average); 0144: or the rolling mean minus K sigmas (request_outlier); 0145: or the
++            // CONVERSATION's rolling average / outlier floor (conversation_average / conversation_outlier, keyed
++            // by the stream's group and persisted across its turns); every row of a window shares its tau
++            var row_taus: [round.max_rows]f32 = undefined;
++            if (cfg.conf_adaptive) {
++                for (windows, 0..) |w, k| {
++                    const row0 = self.built.wins[k].row;
++                    const tau: f32 = @floatCast(self.streams.getPtr(w.stream).?.conf_ema);
++                    for (0..w.rows()) |r| row_taus[row0 + r] = tau;
++                }
++            } else if (cfg.conf_outlier) {
++                for (windows, 0..) |w, k| {
++                    const row0 = self.built.wins[k].row;
++                    const lane = self.streams.getPtr(w.stream).?;
++                    const tau: f32 = @floatCast(outlierTau(lane.conf_ema, lane.conf_var_ema));
++                    for (0..w.rows()) |r| row_taus[row0 + r] = tau;
++                }
++            } else if (cfg.conf_conv_adaptive) {
++                for (windows, 0..) |w, k| {
++                    const row0 = self.built.wins[k].row;
++                    const lane = self.streams.getPtr(w.stream).?;
++                    const tau: f32 = @floatCast(convTau(&self.conv_conf, lane, false));
++                    for (0..w.rows()) |r| row_taus[row0 + r] = tau;
++                }
++            } else if (cfg.conf_conv_outlier) {
++                for (windows, 0..) |w, k| {
++                    const row0 = self.built.wins[k].row;
++                    const lane = self.streams.getPtr(w.stream).?;
++                    const tau: f32 = @floatCast(convTau(&self.conv_conf, lane, true));
++                    for (0..w.rows()) |r| row_taus[row0 + r] = tau;
++                }
++            } else {
++                @memset(row_taus[0..n_rows], cfg.conf_threshold);
++            }
++            const gs = gateStats(confs[0..n_rows], row_taus[0..n_rows], conf_dbg);
++            // 0147: the round's graduated depth — 0..N extra passes (N = cfg.depth - 1) set by the deepest row's
++            // deficit below its τ; the round runs that many passes instead of the full trained depth.
++            const depth: u8 = roundDepth(confs[0..n_rows], row_taus[0..n_rows], cfg.depth - 1);
++            if (try self.begin(.confidence_step)) {
++                try self.wire.int(gpa, u8, depth);
++                try self.flush();
++            }
++            // 0147: mirror the pass rings this round will not execute from the base ring's state, on both ranks: a
++            // pass the round skips keeps its ring at base content for the round's positions, so the next round's
++            // pass continues from the same state (the skip path's old all-rings mirror, generalized). The copies
++            // enqueue on the round's stream, ordered after the probe's base write and before the round's other
++            // kernels; the rings they touch are disjoint from the passes this round does run.
++            if (@as(usize, depth) < cfg.depth) try m.mirrorPassRingsFrom(rows, depth);
++            m.rd.loop_depth_override = depth;
++            if (gs.replay) {
++                // the round replays at its graduated depth: the same rows and absorb set as the probe, now looping
++                try m.verifyMode(rows, self.built.absorb[0..windows.len], true, 0);
++                logits = try m.roundLogits(n_rows);
++                if (m.ringFailed()) return error.RingFailed;
++                self.conf_replays += 1;
++            } else {
++                self.conf_skips += 1;
++            }
++            self.conf_depth_hist[depth] += 1;
++            // 0143/0144: the requests' rolling averages take this round's mean probe confidence (every row,
++            // read or not by the decision's scan); the outlier's variance EMA folds in this round's squared
++            // deviation from the mean before the update; 0145: the conversation strategies fold into the
++            // CONVERSATION's state (keyed by group, persisted across turns) instead. Only rank 0 runs this gate
++            // block — the follower takes the decision from the confidence_step frame and never reads its taus, so
++            // the follower's EMA state is unused and deliberately never updated
++            if (cfg.conf_adaptive or cfg.conf_outlier or cfg.conf_conv_adaptive or cfg.conf_conv_outlier) {
++                for (windows, 0..) |w, k| {
++                    const row0 = self.built.wins[k].row;
++                    var sum: f64 = 0.0;
++                    for (0..w.rows()) |r| sum += confs[row0 + r];
++                    const lane = self.streams.getPtr(w.stream).?;
++                    const obs = sum / @as(f64, @floatFromInt(w.rows()));
++                    if (cfg.conf_conv_adaptive or cfg.conf_conv_outlier) {
++                        if (lane.group == 0) {
++                            // no conversation identity: the request's own rolling average (graceful degradation)
++                            if (cfg.conf_conv_outlier) {
++                                const dev = obs - lane.conf_ema;
++                                lane.conf_var_ema = emaStep(lane.conf_var_ema, dev * dev);
++                            }
++                            lane.conf_ema = emaStep(lane.conf_ema, obs);
++                            lane.conf_ema_n += 1;
++                        } else {
++                            const g = lane.group;
++                            // seed on first sight (defaults: ema 0.80, var 0.01, ema_n 0); OOM skips this fold
++                            if (!self.conv_conf.contains(g)) self.conv_conf.put(self.gpa, g, .{ .last_clock = self.conv_clock }) catch {};
++                            if (self.conv_conf.getPtr(g)) |cc| {
++                                if (cfg.conf_conv_outlier) {
++                                    const dev = obs - cc.ema;
++                                    cc.var_ema = emaStep(cc.var_ema, dev * dev);
++                                }
++                                cc.ema = emaStep(cc.ema, obs);
++                                cc.ema_n += 1;
++                                cc.last_clock = self.conv_clock;
++                            }
++                        }
++                    } else {
++                        if (cfg.conf_outlier) {
++                            const dev = obs - lane.conf_ema;
++                            lane.conf_var_ema = emaStep(lane.conf_var_ema, dev * dev);
++                        }
++                        lane.conf_ema = emaStep(lane.conf_ema, obs);
++                        lane.conf_ema_n += 1;
++                    }
++                }
++                if ((cfg.conf_conv_adaptive or cfg.conf_conv_outlier) and self.conv_conf.count() > conv_conf_cap) {
++                    reapConvConf(&self.conv_conf, self.conv_clock);
++                }
++            }
++            if (conf_dbg) {
++                std.log.info("dsv41-loop: confidence gate round {d}: rows={d} min_conf={d:.4} (row {d}) mean_conf={d:.4} threshold={d:.3} decision={s} depth={d}", .{
++                    self.conf_skips + self.conf_replays,
++                    n_rows,
++                    gs.min,
++                    gs.min_row,
++                    gs.mean,
++                    row_taus[gs.min_row],
++                    if (gs.replay) "replay" else "skip",
++                    depth,
++                });
++                logRowConfs(self.conf_skips + self.conf_replays, "probe", n_rows, confs[0..n_rows]);
++            }
++            if (conf_dbg and gs.replay) {
++                // 0142: did looping raise the rows' confidence? The replayed round's final logits (LoopCD and
++                // the coda included) give the post-loop confidences the drawn tokens actually had; the per-pass
++                // probe gives each pass's core-exit curve — where the confidence saturates.
++                var post_confs: [round.max_rows]f64 = undefined;
++                var post_sum: f64 = 0.0;
++                var post_min = std.math.inf(f64);
++                var delta_sum: f64 = 0.0;
++                var rows_up: u64 = 0;
++                for (0..n_rows) |i| {
++                    post_confs[i] = rowCert(logits[i * V ..][0..V], cfg.conf_metric);
++                    post_sum += post_confs[i];
++                    post_min = @min(post_min, post_confs[i]);
++                    const delta = post_confs[i] - confs[i];
++                    delta_sum += delta;
++                    if (post_confs[i] > confs[i]) rows_up += 1;
++                }
++                self.conf_post_sum += post_sum;
++                self.conf_post_n += n_rows;
++                self.conf_delta_sum += delta_sum;
++                self.conf_delta_n += n_rows;
++                self.conf_rows_up += rows_up;
++                std.log.info("dsv41-loop: confidence gate round {d}: post_min_conf={d:.4} post_mean_conf={d:.4} delta_mean={d:.4} rows_up={d}/{d}", .{
++                    self.conf_skips + self.conf_replays,
++                    post_min,
++                    post_sum / @as(f64, @floatFromInt(n_rows)),
++                    delta_sum / @as(f64, @floatFromInt(n_rows)),
++                    rows_up,
++                    n_rows,
++                });
++                logRowConfs(self.conf_skips + self.conf_replays, "post", n_rows, post_confs[0..n_rows]);
++                if (m.rd.conf_pass_probe) {
++                    // 0147 review fix: the round ran `depth` extra passes plus the baseline = depth + 1 probed passes
++                    const n_passes: usize = depth + 1;
++                    const pass_logits = try m.roundConfPassLogits(n_rows, n_passes);
++                    const stride = m.eng.round_rows * V;
++                    for (0..n_passes) |p| {
++                        var p_confs: [round.max_rows]f64 = undefined;
++                        var p_sum: f64 = 0.0;
++                        var p_min = std.math.inf(f64);
++                        var p_margin_sum: f64 = 0.0;
++                        var p_entropy_sum: f64 = 0.0;
++                        for (0..n_rows) |i| {
++                            const row = pass_logits[p * stride + i * V ..][0..V];
++                            p_confs[i] = rowConfidence(row);
++                            p_sum += p_confs[i];
++                            p_min = @min(p_min, p_confs[i]);
++                            const rd = rowDist(row); // 0145 (3b): margin + entropy alongside top-1
++                            p_margin_sum += rd.margin;
++                            p_entropy_sum += rd.entropy;
++                        }
++                        self.conf_pass_sum[p] += p_sum;
++                        self.conf_pass_n[p] += n_rows;
++                        self.conf_pass_min[p] = @min(self.conf_pass_min[p], p_min);
++                        self.conf_pass_margin_sum[p] += p_margin_sum;
++                        self.conf_pass_entropy_sum[p] += p_entropy_sum;
++                        const nf = @as(f64, @floatFromInt(n_rows));
++                        std.log.info("dsv41-loop: confidence gate round {d}: pass {d} min_conf={d:.4} mean_conf={d:.4}", .{
++                            self.conf_skips + self.conf_replays,
++                            p,
++                            p_min,
++                            p_sum / nf,
++                        });
++                        std.log.info("dsv41-loop: confidence gate round {d}: pass {d} mean_margin={d:.4} mean_entropy={d:.4}", .{
++                            self.conf_skips + self.conf_replays,
++                            p,
++                            p_margin_sum / nf,
++                            p_entropy_sum / nf,
++                        });
++                        var tag_buf: [8]u8 = undefined;
++                        const tag = std.fmt.bufPrint(&tag_buf, "pass{d}", .{p}) catch "pass?";
++                        logRowConfs(self.conf_skips + self.conf_replays, tag, n_rows, p_confs[0..n_rows]);
++                    }
++                }
++            }
++            const tot = self.conf_skips + self.conf_replays;
++            if (tot % 256 == 0) {
++                const spct = 100.0 * @as(f64, @floatFromInt(self.conf_skips)) / @as(f64, @floatFromInt(tot));
++                var tau_buf: [16]u8 = undefined;
++                const tau_s: []const u8 = if (cfg.conf_adaptive)
++                    "request_average"
++                else if (cfg.conf_outlier)
++                    "request_outlier"
++                else if (cfg.conf_conv_adaptive)
++                    "conversation_average"
++                else if (cfg.conf_conv_outlier)
++                    "conversation_outlier"
++                else
++                    std.fmt.bufPrint(&tau_buf, "{d:.3}", .{cfg.conf_threshold}) catch "?";
++                const metric_s: []const u8 = switch (cfg.conf_metric) {
++                    .top1 => "top1",
++                    .margin => "margin",
++                    .entropy => "entropy",
++                    .composite => "composite",
++                };
++                std.log.info("dsv41-loop: confidence gate stats: skips={d} replays={d} skip_pct={d:.1}% (threshold={s} metric={s}) depth_hist=[{d},{d},{d},{d}]", .{ self.conf_skips, self.conf_replays, spct, tau_s, metric_s, self.conf_depth_hist[0], self.conf_depth_hist[1], self.conf_depth_hist[2], self.conf_depth_hist[3] });
++                // 0142/0143's aggregates on their own lines (the 0140 lines keep their formats for the parser)
++                if (self.conf_delta_n > 0) {
++                    var pass_means: [loop_mod.max_depth]f64 = @splat(0);
++                    for (0..loop_mod.max_depth) |p| {
++                        if (self.conf_pass_n[p] > 0) pass_means[p] = self.conf_pass_sum[p] / @as(f64, @floatFromInt(self.conf_pass_n[p]));
++                    }
++                    std.log.info("dsv41-loop: confidence gate metrics: post_mean={d:.4} delta_mean={d:.4} rows_up={d}/{d} pass_means=[{d:.4},{d:.4},{d:.4},{d:.4}]", .{
++                        self.conf_post_sum / @as(f64, @floatFromInt(self.conf_post_n)),
++                        self.conf_delta_sum / @as(f64, @floatFromInt(self.conf_delta_n)),
++                        self.conf_rows_up,
++                        self.conf_delta_n,
++                        pass_means[0],
++                        pass_means[1],
++                        pass_means[2],
++                        pass_means[3],
++                    });
++                }
++                // 0145 (3b): each pass's mean top1-top2 margin and mean normalized entropy (the distribution-shape
++                // curve alongside top-1's pass_means). Only present when the per-pass probe ran.
++                if (self.conf_pass_n[0] > 0) {
++                    var pm: [4]f64 = @splat(0);
++                    var pe: [4]f64 = @splat(0);
++                    for (0..4) |p| {
++                        if (self.conf_pass_n[p] > 0) {
++                            const c = @as(f64, @floatFromInt(self.conf_pass_n[p]));
++                            pm[p] = self.conf_pass_margin_sum[p] / c;
++                            pe[p] = self.conf_pass_entropy_sum[p] / c;
++                        }
++                    }
++                    std.log.info("dsv41-loop: confidence gate metrics: pass_margins=[{d:.4},{d:.4},{d:.4},{d:.4}] pass_entropies=[{d:.4},{d:.4},{d:.4},{d:.4}]", .{ pm[0], pm[1], pm[2], pm[3], pe[0], pe[1], pe[2], pe[3] });
++                }
++                if (cfg.conf_adaptive or cfg.conf_outlier) {
++                    var ema_min = std.math.inf(f64);
++                    var ema_max: f64 = -std.math.inf(f64);
++                    var ema_sum: f64 = 0.0;
++                    var ema_n: u64 = 0;
++                    var var_sum: f64 = 0.0;
++                    var tau_min = std.math.inf(f64);
++                    var tau_max: f64 = -std.math.inf(f64);
++                    var vit = self.streams.valueIterator();
++                    while (vit.next()) |lane| {
++                        if (lane.conf_ema_n == 0) continue; // an untouched seed is not the context's average
++                        ema_min = @min(ema_min, lane.conf_ema);
++                        ema_max = @max(ema_max, lane.conf_ema);
++                        ema_sum += lane.conf_ema;
++                        ema_n += 1;
++                        if (cfg.conf_outlier) {
++                            var_sum += lane.conf_var_ema;
++                            const tau = outlierTau(lane.conf_ema, lane.conf_var_ema);
++                            tau_min = @min(tau_min, tau);
++                            tau_max = @max(tau_max, tau);
++                        }
++                    }
++                    if (ema_n > 0) {
++                        if (cfg.conf_outlier) {
++                            std.log.info("dsv41-loop: confidence gate outlier: ema_min={d:.4} ema_max={d:.4} ema_mean={d:.4} var_mean={d:.6} tau_min={d:.4} tau_max={d:.4} sigma={d:.1} streams={d}", .{
++                                ema_min,
++                                ema_max,
++                                ema_sum / @as(f64, @floatFromInt(ema_n)),
++                                var_sum / @as(f64, @floatFromInt(ema_n)),
++                                tau_min,
++                                tau_max,
++                                conf_outlier_sigma,
++                                ema_n,
++                            });
++                        } else {
++                            std.log.info("dsv41-loop: confidence gate adaptive: ema_min={d:.4} ema_max={d:.4} ema_mean={d:.4} streams={d}", .{ ema_min, ema_max, ema_sum / @as(f64, @floatFromInt(ema_n)), ema_n });
++                        }
++                    }
++                } else if (cfg.conf_conv_adaptive or cfg.conf_conv_outlier) {
++                    // 0145: the conversation strategies' aggregate — over the per-CONVERSATION store the gate
++                    // keys by, not the per-request lanes
++                    var c_ema_min = std.math.inf(f64);
++                    var c_ema_max: f64 = -std.math.inf(f64);
++                    var c_ema_sum: f64 = 0.0;
++                    var c_ema_n: u64 = 0;
++                    var c_var_sum: f64 = 0.0;
++                    var c_tau_min = std.math.inf(f64);
++                    var c_tau_max: f64 = -std.math.inf(f64);
++                    var cit = self.conv_conf.valueIterator();
++                    while (cit.next()) |cc| {
++                        if (cc.ema_n == 0) continue; // an untouched seed is not the conversation's average
++                        c_ema_min = @min(c_ema_min, cc.ema);
++                        c_ema_max = @max(c_ema_max, cc.ema);
++                        c_ema_sum += cc.ema;
++                        c_ema_n += 1;
++                        if (cfg.conf_conv_outlier) {
++                            c_var_sum += cc.var_ema;
++                            const tau = outlierTau(cc.ema, cc.var_ema);
++                            c_tau_min = @min(c_tau_min, tau);
++                            c_tau_max = @max(c_tau_max, tau);
++                        }
++                    }
++                    if (c_ema_n > 0) {
++                        if (cfg.conf_conv_outlier) {
++                            std.log.info("dsv41-loop: confidence gate conv-outlier: ema_min={d:.4} ema_max={d:.4} ema_mean={d:.4} var_mean={d:.6} tau_min={d:.4} tau_max={d:.4} sigma={d:.1} convs={d}", .{
++                                c_ema_min,
++                                c_ema_max,
++                                c_ema_sum / @as(f64, @floatFromInt(c_ema_n)),
++                                c_var_sum / @as(f64, @floatFromInt(c_ema_n)),
++                                c_tau_min,
++                                c_tau_max,
++                                conf_outlier_sigma,
++                                c_ema_n,
++                            });
++                        } else {
++                            std.log.info("dsv41-loop: confidence gate conv-adaptive: ema_min={d:.4} ema_max={d:.4} ema_mean={d:.4} convs={d}", .{ c_ema_min, c_ema_max, c_ema_sum / @as(f64, @floatFromInt(c_ema_n)), c_ema_n });
++                        }
++                    }
++                }
++            }
++        }
+         for (windows, out, 0..) |w, *o, k| {
+             const row0 = self.built.wins[k].row;
+             for (0..w.rows()) |r| {
+@@ -1551,6 +1971,182 @@ pub const Lanes = struct {
+         }
+     }
+ 
++    /// A row's top-1 probability: the confidence gate's statistic, on the host from the round's full logits.
++    /// 0147: the gate's row confidence under the configured metric. top-1 alone saturates near 1.0 for many rows
++    /// and understates how certain a row really is; margin (the top1-top2 probability gap) and 1 - normalized
++    /// entropy keep resolving the distribution's shape where top-1 cannot; composite averages the three aspects.
++    fn rowCert(row_logits: []const f32, metric: loop_mod.ConfMetric) f64 {
++        if (metric == .top1) return rowConfidence(row_logits);
++        const rd = rowDist(row_logits);
++        return switch (metric) {
++            .margin => rd.margin,
++            .entropy => 1.0 - rd.entropy,
++            .composite => (rd.top1 + rd.margin + (1.0 - rd.entropy)) / 3.0,
++            .top1 => rd.top1,
++        };
++    }
++
++    /// 0147: one row's loop depth — ceil(N · relative deficit), 0 at or above τ. The relative deficit (τ - c)/τ
++    /// puts every threshold on one scale: a row at half its τ earns half of N's passes, rounded up (a row below
++    /// τ always earns at least one pass).
++    fn rowDepth(conf: f64, tau: f32, n: usize) u8 {
++        const t: f64 = @floatCast(tau);
++        if (!(conf < t)) return 0;
++        const rel: f64 = (t - conf) / t;
++        const d: f64 = @ceil(@as(f64, @floatFromInt(n)) * rel);
++        return @intFromFloat(@min(d, @as(f64, @floatFromInt(n))));
++    }
++
++    /// 0147: a round's depth — the deepest row's (a round loops as hard as its least-certain row needs); 0 when
++    /// every row is at or above its τ (the round skips the extra passes entirely).
++    fn roundDepth(confs: []const f64, row_taus: []const f32, n: usize) u8 {
++        var d: u8 = 0;
++        for (confs, 0..) |c, i| d = @max(d, rowDepth(c, row_taus[i], n));
++        return d;
++    }
++
++    /// Track-2A's rowMargin (Mikehutu 0070) compared the top1-top2 logit margin; this reads the softmax's first
++    /// entry instead, so the threshold is a probability (TF_DS_LOOP_CONFIDENCE_THRESHOLD, "a >=95% gate"). The
++    /// max shifts the exps; the sum accumulates in f64, skipping terms more than 25 nats below the max (each
++    /// under 1.4e-11, and the sum is at least 1, so the truncation is under 2e-6 of it).
++    fn rowConfidence(row_logits: []const f32) f64 {
++        var max1: f32 = -std.math.inf(f32);
++        for (row_logits) |v| max1 = @max(max1, v);
++        var sum: f64 = 0.0;
++        for (row_logits) |v| {
++            const d = v - max1;
++            if (d > -25.0) sum += @as(f64, @exp(d));
++        }
++        // p1 = exp(max1) / Σ exp(x_i) = exp(max1) / (exp(max1) · sum) = 1 / sum: the max shifts the exps out
++        // of the numerator, so the returned confidence is the softmax's top-1 probability for any logit scale
++        // (0141: the port returned exp(max1 - log(sum)), which only equals p1 when max1 = 0 and grew without
++        // bound for the large positive logits a real row carries — every round then read as confident).
++        return 1.0 / sum;
++    }
++
++    /// 0145 (3b): the distribution-shape metrics alongside top-1 confidence. `margin` is the top1-top2 PROBABILITY
++    /// gap (p1 - p2, in [0,1)); `entropy` is the softmax entropy in nats normalized by log(vocab) (in [0,1], lower
++    /// = more concentrated). top-1 alone saturates near 1.0 for many rows, so it cannot show whether the loop
++    /// sharpens the distribution; a falling margin-with-rising-confidence or falling entropy is the sharpening
++    /// top-1 hides. Same -25 exp cutoff as rowConfidence (skipped terms contribute < 1e-4 nats at vocab size).
++    const RowDist = struct { top1: f64, margin: f64, entropy: f64 };
++    fn rowDist(row_logits: []const f32) RowDist {
++        var max1: f32 = -std.math.inf(f32);
++        var max2: f32 = -std.math.inf(f32);
++        for (row_logits) |v| {
++            if (v > max1) {
++                max2 = max1;
++                max1 = v;
++            } else if (v > max2) {
++                max2 = v;
++            }
++        }
++        var sum: f64 = 0.0;
++        var dexp: f64 = 0.0; // Σ d_i·exp(d_i), d_i = v_i - max1
++        const fmax1: f64 = @as(f64, max1);
++        for (row_logits) |v| {
++            const d = @as(f64, v) - fmax1;
++            if (d > -25.0) {
++                const e = @exp(d);
++                sum += e;
++                dexp += d * e;
++            }
++        }
++        const top1 = 1.0 / sum;
++        // p2 = exp(max2 - max1)/sum (max2 <= max1 so the exponent <= 0 and p2 <= top1, margin >= 0)
++        const p2 = @exp(@as(f64, max2) - fmax1) / sum;
++        const margin = top1 - p2;
++        // entropy (nats) = log(sum) - Σ d_i·exp(d_i)/sum ; normalize by log(vocab) -> [0,1]
++        const nats = @log(sum) - dexp / sum;
++        const vocab = @as(f64, @floatFromInt(row_logits.len));
++        const entropy = if (vocab > 1.0) nats / @log(vocab) else 0.0;
++        return .{ .top1 = top1, .margin = margin, .entropy = entropy };
++    }
++
++    /// One EMA step: fold an observation into the rolling average.
++    fn emaStep(ema: f64, obs: f64) f64 {
++        return ema + conf_ema_alpha * (obs - ema);
++    }
++
++    /// 0144: the outlier floor — the rolling mean minus K sigmas of the rolling variance, clamped to [0, 1].
++    /// A row replays only when it sits below this: abnormally low for THIS context, not in absolute terms.
++    fn outlierTau(mean: f64, varr: f64) f64 {
++        const tau = mean - conf_outlier_sigma * @sqrt(varr);
++        return @max(0.0, @min(1.0, tau));
++    }
++
++    /// 0145: conversation_average / conversation_outlier's floor — the CONVERSATION's rolling tau, keyed by the
++    /// stream's group (persisted across its turns, unlike the per-request Lane EMAs). A group the store has not seen
++    /// (this conversation's first gated round) reads the seed, so the floor starts at 0.80 (or mean - K*sigma of it),
++    /// not at 0. Group 0 (grouping off / no conversation identity) degrades to the request's own rolling EMA.
++    fn convTau(conv_conf: *const std.AutoHashMapUnmanaged(u64, ConvConf), lane: *const Lane, outlier: bool) f64 {
++        if (lane.group == 0) return if (outlier) outlierTau(lane.conf_ema, lane.conf_var_ema) else lane.conf_ema;
++        if (conv_conf.get(lane.group)) |c| return if (outlier) outlierTau(c.ema, c.var_ema) else c.ema;
++        return if (outlier) outlierTau(conf_ema_seed, conf_var_seed) else conf_ema_seed;
++    }
++
++    /// 0145: bound the conversation store — drop conversations idle for more than conv_evict_rounds gated rounds.
++    /// Dead keys are collected over a full scan (a fixed batch; the rest wait for a later sweep) and removed only
++    /// after the iteration ends, since removing during it would invalidate the iterator. Both ranks reap over the
++    /// same rounds with the same contents, so their conversation EMAs stay identical.
++    fn reapConvConf(conv_conf: *std.AutoHashMapUnmanaged(u64, ConvConf), conv_clock: u64) void {
++        var dead: [128]u64 = undefined;
++        var ndead: usize = 0;
++        var it = conv_conf.iterator();
++        while (it.next()) |e| {
++            if (ndead < dead.len and conv_clock -| e.value_ptr.last_clock > conv_evict_rounds) {
++                dead[ndead] = e.key_ptr.*;
++                ndead += 1;
++            }
++        }
++        for (dead[0..ndead]) |g| _ = conv_conf.remove(g);
++    }
++
++    /// 0142: the diagnostics' per-row confidence list ("[0.5123,0.6201,...]") for offline distribution
++    /// statistics (median/mode/histogram); max_rows bounds it, the buffer never truncates.
++    fn confList(confs: []const f64, buf: []u8) []const u8 {
++        var out: usize = 0;
++        out += (std.fmt.bufPrint(buf[out..], "[", .{}) catch return "?").len;
++        for (confs, 0..) |c, i| {
++            if (i > 0) out += (std.fmt.bufPrint(buf[out..], ",", .{}) catch return buf[0..out]).len;
++            out += (std.fmt.bufPrint(buf[out..], "{d:.4}", .{c}) catch return buf[0..out]).len;
++        }
++        out += (std.fmt.bufPrint(buf[out..], "]", .{}) catch return buf[0..out]).len;
++        return buf[0..out];
++    }
++
++    /// 0142: one diagnostic round's per-row confidences on their own line (the 0140 round line keeps its format).
++    fn logRowConfs(round_id: u64, tag: []const u8, n: usize, confs: []const f64) void {
++        var buf: [512]u8 = undefined;
++        const list = confList(confs[0..n], &buf);
++        std.log.info("dsv41-loop: confidence gate round {d}: {s}_confs rows={s}", .{ round_id, tag, list });
++    }
++
++    /// The gate's decision over a round's row confidences (0140, 0143, 0144): replay when any row falls below
++    /// its own row tau — the static TF_DS_LOOP_CONFIDENCE_THRESHOLD (every tau equal), with request_average the
++    /// row's stream rolling average, or with request_outlier the rolling mean minus K sigmas. With full_scan
++    /// (TF_DS_LOOP_CONFIDENCE_DEBUG) every row is read for the min/mean diagnostics; without it the scan stops
++    /// at the first low row — the production path's cost, and min/mean then cover only the rows read.
++    const GateStats = struct { replay: bool, min: f64, min_row: usize, mean: f64 };
++    fn gateStats(confs: []const f64, row_taus: []const f32, full_scan: bool) GateStats {
++        var gs = GateStats{ .replay = false, .min = std.math.inf(f64), .min_row = 0, .mean = 0.0 };
++        var n_read: usize = 0;
++        for (confs, 0..) |c, i| {
++            n_read += 1;
++            if (c < gs.min) {
++                gs.min = c;
++                gs.min_row = i;
++            }
++            gs.mean += c;
++            if (c < @as(f64, row_taus[i])) {
++                gs.replay = true;
++                if (!full_scan) break;
++            }
++        }
++        if (n_read > 0) gs.mean /= @as(f64, @floatFromInt(n_read));
++        return gs;
++    }
++
+     /// verifyFn's windows as both ranks build them (each stream's Lane: slot, extent, part, generation; its pending
+     /// row, held drafts and host drafts), then the planner's round (kvRound: its frames go out before the verify's).
+     fn roundWins(self: *Lanes, windows: []const be.Window, ids: *[max_streams][max_rows]i32, wins: *[max_streams]Win) !void {
+@@ -2369,6 +2965,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+         m.fill_seq = &.{};
+     }
+     var built: Built = .{};
++    var last_rows: ?round.Rows = null; // the confidence gate's replay set: the verify frame's rows, until its gate's word
++    var last_nw: usize = 0; //   ...and the window count its absorb slice reads
+     var step: u64 = 0;
+     var slot: usize = 0;
+     var img_rows: std.ArrayList(u8) = .empty; // a prompt's image rows as their pieces come
+@@ -2423,6 +3021,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+             13 => .fill_slice,
+             14 => .pass_keyed,
+             15 => .head_fallback,
++            16 => .confidence_step,
+             else => return error.BadFrame,
+         };
+         if (try r.int(u64) != step) return error.OutOfStep;
+@@ -2430,8 +3029,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+         if (spill) |sd| sd.service(std.time.ns_per_ms); // (rank 0 pumps between its primitives alike)
+         // a chunk's read-ahead of the next is done before anything but that chunk (a prompt's ids may change)
+         // (a round beside a part-run chunk leaves the read-ahead running, as rank 0's park does: Model.pauseAhead)
+-        if (kind != .fill_chunk and kind != .fill_slice and kind != .snap_save and kind != .snap_restore and kind != .fill_images and kind != .rank_wire) {
+-            // (a head_fallback belongs to the round its .verify framed: it pauses the read-ahead as the round does)
++        if (kind != .fill_chunk and kind != .fill_slice and kind != .snap_save and kind != .snap_restore and kind != .fill_images and kind != .rank_wire and kind != .confidence_step) {
++            // (a head_fallback belongs to the round its .verify framed: it pauses the read-ahead as the round does;
++            // a confidence_step likewise belongs to its .verify's round and stays parked as that round's read-ahead is)
+             if (kind == .verify or kind == .pass or kind == .head_fallback) {
+                 m.pauseAhead();
+             } else {
+@@ -2496,6 +3096,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+                     if (kvf) |kf| try kf.checkWin(wins[k].slot, wins[k].base, wins[k].end, @intCast(wins[k].part), wins[k].gen);
+                 }
+                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
++                last_rows = rows; // the confidence gate's replay set, until this round's confidence_step word
++                last_nw = nw;
+                 if (spill) |sd| for (wins[0..nw]) |w| sd.bump(w.base + w.start, w.base + w.start + w.ids.len);
+                 m.verifyMode(rows, built.absorb[0..nw], loop_on, fast_head_k) catch |err| try roundRefused(err);
+                 if (m.prof) {
+@@ -2511,6 +3113,21 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+                 if (rcount == 0 or rcount > round.max_rows) return error.BadFrame;
+                 m.finishFullHead(@intCast(rcount)) catch |err| try roundRefused(err);
+             },
++            .confidence_step => {
++                // TF_DS_LOOP's confidence gate (Track-2A): rank 0 probed this round at T=1 and chose the round's
++                // graduated depth (0 = skip; k = k extra passes). Mirror the pass rings the round will not execute
++                // from the base ring's state and run the round at that depth. The same rows and absorb set as the
++                // verify frame this step follows.
++                const depth: u8 = try r.int(u8);
++                const cfg_depth: usize = if (m.loop) |l| l.cfg.depth else return error.BadFrame;
++                if (cfg_depth < 2 or depth > cfg_depth - 1) return error.BadFrame;
++                const rows = last_rows orelse return error.BadFrame;
++                if (@as(usize, depth) < cfg_depth) m.mirrorPassRingsFrom(rows, depth) catch |err| try roundRefused(err);
++                m.rd.loop_depth_override = depth;
++                if (depth != 0) {
++                    m.verifyMode(rows, built.absorb[0..last_nw], true, 0) catch |err| try roundRefused(err);
++                }
++            },
+             .pass, .pass_keyed => {
+                 const n = try r.int(u32);
+                 const steps = try r.int(u32);
+@@ -2643,6 +3260,204 @@ test "a frame's fields read back as written" {
+     try std.testing.expectError(error.ShortFrame, r.int(u8));
+ }
+ 
++test "rowConfidence is the softmax's top-1 entry" {
++    // a uniform row: every token equally likely -> p1 = 1 / row length
++    const uniform = [_]f32{ 0, 0, 0, 0 };
++    try std.testing.expectApproxEqAbs(@as(f64, 0.25), Lanes.rowConfidence(&uniform), 1e-9);
++    // a 3:1 split (the second logit log(1/3) below the first) -> p1 = 0.75
++    const third: f32 = @log(@as(f32, 1.0) / 3.0);
++    const split = [_]f32{ 0.0, third };
++    try std.testing.expectApproxEqAbs(@as(f64, 0.75), Lanes.rowConfidence(&split), 1e-6);
++    // a peaked row: one token 30 nats above the rest -> p1 rounds to 1
++    const peaked = [_]f32{ 30.0, 0.0, 0.0 };
++    try std.testing.expect(Lanes.rowConfidence(&peaked) > 0.999999);
++    // the 25-nat truncation keeps the sum honest: terms below it move p1 by less than 1e-9
++    const tail = [_]f32{ 0.0, -20.0, -26.0, -26.0 };
++    try std.testing.expectApproxEqAbs(@as(f64, 1.0), Lanes.rowConfidence(&tail), 1e-7);
++    // a large positive max logit (a real row's scale): p1 stays a probability — the numerator's exp(max1)
++    // cancels against the shifted sum (0141 regression: the port returned exp(30)/2 here)
++    const big = [_]f32{ 30.0, 30.0, 0.0 };
++    try std.testing.expectApproxEqAbs(@as(f64, 0.5), Lanes.rowConfidence(&big), 1e-9);
++    // a large negative max logit behaves the same way
++    const neg = [_]f32{ -30.0, -30.0, -60.0 };
++    try std.testing.expectApproxEqAbs(@as(f64, 0.5), Lanes.rowConfidence(&neg), 1e-9);
++}
++
++test "rowDist reports top1, the top1-top2 margin, and normalized entropy" {
++    // uniform row: every token equally likely -> margin 0 (no top-2 gap), entropy 1 (maximally spread)
++    const uniform = [_]f32{ 0, 0, 0, 0 };
++    const u = Lanes.rowDist(&uniform);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.25), u.top1, 1e-9);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.0), u.margin, 1e-9);
++    try std.testing.expectApproxEqAbs(@as(f64, 1.0), u.entropy, 1e-9);
++    // a 3:1 split [0.75, 0.25]: margin = p1 - p2 = 0.5; entropy of (0.75,0.25)/log(2) ~ 0.8113
++    const third: f32 = @log(@as(f32, 1.0) / 3.0);
++    const split = [_]f32{ 0.0, third };
++    const s = Lanes.rowDist(&split);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.75), s.top1, 1e-6);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.5), s.margin, 1e-6);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.8113), s.entropy, 1e-3);
++    // a peaked row: top1 ~ 1, margin ~ 1, entropy ~ 0 (the distribution collapsed onto one token)
++    const peaked = [_]f32{ 30.0, 0.0, 0.0 };
++    const p = Lanes.rowDist(&peaked);
++    try std.testing.expect(p.top1 > 0.999999);
++    try std.testing.expect(p.margin > 0.999999);
++    try std.testing.expect(p.entropy < 1e-4);
++    // top1 agrees with rowConfidence on the same row (the two metrics share the softmax)
++    const big = [_]f32{ 30.0, 29.0, 0.0, -5.0 };
++    try std.testing.expectApproxEqAbs(Lanes.rowConfidence(&big), Lanes.rowDist(&big).top1, 1e-12);
++    // sharpening is visible even when top-1 is already saturated: [10,0,..] vs [30,0,..] both read top1 ~ 1,
++    // but the margin/entropy differ — this is the signal top-1 hides (3b)
++    const mild = [_]f32{ 10.0, 0.0, 0.0 };
++    const hard = [_]f32{ 30.0, 0.0, 0.0 };
++    try std.testing.expect(Lanes.rowDist(&hard).margin > Lanes.rowDist(&mild).margin);
++    try std.testing.expect(Lanes.rowDist(&hard).entropy < Lanes.rowDist(&mild).entropy);
++}
++
++test "gateStats decides on the rows' confidences and reports the min/mean over the rows read" {
++    // all confident: skip; min/mean cover every row
++    const ok = [_]f64{ 0.95, 0.91, 0.99 };
++    const taus9 = [_]f32{ 0.9, 0.9, 0.9 };
++    const s1 = Lanes.gateStats(&ok, &taus9, false);
++    try std.testing.expect(!s1.replay);
++    try std.testing.expectEqual(@as(usize, 1), s1.min_row);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.91), s1.min, 1e-12);
++    try std.testing.expectApproxEqAbs((0.95 + 0.91 + 0.99) / 3.0, s1.mean, 1e-12);
++    // one low row: replay; without the full scan the rows after the first low one are not read
++    const low = [_]f64{ 0.95, 0.50, 0.99 };
++    const s2 = Lanes.gateStats(&low, &taus9, false);
++    try std.testing.expect(s2.replay);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.50), s2.min, 1e-12);
++    try std.testing.expectApproxEqAbs((0.95 + 0.50) / 2.0, s2.mean, 1e-12); // only rows 0..1 were read
++    // with the full scan every row is read: the mean covers all three
++    const s3 = Lanes.gateStats(&low, &taus9, true);
++    try std.testing.expect(s3.replay);
++    try std.testing.expectEqual(@as(usize, 1), s3.min_row);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.50), s3.min, 1e-12);
++    try std.testing.expectApproxEqAbs((0.95 + 0.50 + 0.99) / 3.0, s3.mean, 1e-12);
++    // a row exactly at the threshold is not low (the gate is "at or above"; 0.5 is exact in f32 and f64)
++    const exact = [_]f64{0.5};
++    const exact_taus = [_]f32{0.5};
++    try std.testing.expect(!Lanes.gateStats(&exact, &exact_taus, true).replay);
++    // empty: no replay, mean 0, min left at its sentinel
++    const s4 = Lanes.gateStats(&.{}, &.{}, true);
++    try std.testing.expect(!s4.replay);
++    try std.testing.expectEqual(@as(f64, 0.0), s4.mean);
++    try std.testing.expect(s4.min == std.math.inf(f64));
++}
++
++test "gateStats takes each row's tau from the row (0143's per-context averages)" {
++    // the same rows, per-row taus: row 1's low tau lets it pass where the static gate replays
++    const confs = [_]f64{ 0.95, 0.50, 0.99 };
++    const mixed = [_]f32{ 0.9, 0.4, 0.9 };
++    const s = Lanes.gateStats(&confs, &mixed, true);
++    try std.testing.expect(!s.replay); // 0.50 >= 0.4: every row clears its own tau
++    // a row above its static tau but below a higher per-row tau still replays
++    const stricter = [_]f32{ 0.9, 0.6, 0.9 };
++    try std.testing.expect(Lanes.gateStats(&confs, &stricter, true).replay); // 0.50 < 0.6
++    // min/mean are tau-independent
++    try std.testing.expectApproxEqAbs(@as(f64, 0.50), s.min, 1e-12);
++    try std.testing.expectEqual(@as(usize, 1), s.min_row);
++    try std.testing.expectApproxEqAbs((0.95 + 0.50 + 0.99) / 3.0, s.mean, 1e-12);
++}
++
++test "the request_average EMA seeds at 0.80, moves toward observations, and converges" {
++    // the seed is a prior, not a starting-at-zero average
++    try std.testing.expectApproxEqAbs(@as(f64, 0.80), conf_ema_seed, 1e-12);
++    // one step moves 5% of the way from the seed toward the observation
++    const up = Lanes.emaStep(0.80, 1.0);
++    try std.testing.expectApproxEqAbs(0.80 + 0.05 * 0.20, up, 1e-12);
++    const down = Lanes.emaStep(0.80, 0.0);
++    try std.testing.expectApproxEqAbs(0.80 - 0.05 * 0.80, down, 1e-12);
++    // a constant observation: the EMA converges to it from the seed
++    var ema: f64 = conf_ema_seed;
++    for (0..500) |_| ema = Lanes.emaStep(ema, 0.95);
++    try std.testing.expectApproxEqAbs(0.95, ema, 1e-6);
++    // an oscillating observation: the EMA stays near the mean, far from either extreme
++    var ema2: f64 = conf_ema_seed;
++    for (0..500) |i| ema2 = Lanes.emaStep(ema2, if (i % 2 == 0) 1.0 else 0.0);
++    try std.testing.expect(ema2 > 0.4 and ema2 < 0.6);
++}
++
++test "the conversation EMA keys by group, persists across turns, and seeds per conversation" {
++    const gpa = std.testing.allocator;
++    var conv_conf = std.AutoHashMapUnmanaged(u64, ConvConf){};
++    defer conv_conf.deinit(gpa);
++
++    // a lane in conversation 7 with no store entry yet: its first gated round reads the seed, not zero
++    const lane7 = Lane{ .slot = 0, .base = 0, .end = 0, .group = 7 };
++    try std.testing.expectApproxEqAbs(@as(f64, 0.80), Lanes.convTau(&conv_conf, &lane7, false), 1e-12);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.60), Lanes.convTau(&conv_conf, &lane7, true), 1e-12); // 0.80 - 2*sqrt(0.01)
++
++    // conversation 7 has spoken many low-confidence rounds: its own floor, persisted across its turns
++    try conv_conf.put(gpa, 7, .{ .ema = 0.50, .ema_n = 100, .var_ema = 0.01, .last_clock = 10 });
++    try std.testing.expectApproxEqAbs(@as(f64, 0.50), Lanes.convTau(&conv_conf, &lane7, false), 1e-12);
++    // a DIFFERENT conversation (8) still reads the seed — per-conversation, not shared across conversations
++    const lane8 = Lane{ .slot = 0, .base = 0, .end = 0, .group = 8 };
++    try std.testing.expectApproxEqAbs(@as(f64, 0.80), Lanes.convTau(&conv_conf, &lane8, false), 1e-12);
++
++    // group 0 (no conversation identity): degrades to the request's own rolling EMA, not the seed
++    const lane0 = Lane{ .slot = 0, .base = 0, .end = 0, .group = 0, .conf_ema = 0.70, .conf_var_ema = 0.04 };
++    try std.testing.expectApproxEqAbs(@as(f64, 0.70), Lanes.convTau(&conv_conf, &lane0, false), 1e-12);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.30), Lanes.convTau(&conv_conf, &lane0, true), 1e-12); // 0.70 - 2*sqrt(0.04)
++}
++
++test "reapConvConf drops conversations idle past conv_evict_rounds and keeps the active and boundary ones" {
++    const gpa = std.testing.allocator;
++    var conv_conf = std.AutoHashMapUnmanaged(u64, ConvConf){};
++    defer conv_conf.deinit(gpa);
++
++    const clock = conv_evict_rounds + 100;
++    try conv_conf.put(gpa, 1, .{ .last_clock = clock - conv_evict_rounds }); // age == conv_evict_rounds: kept (not >)
++    try conv_conf.put(gpa, 2, .{ .last_clock = clock - conv_evict_rounds - 50 }); // age > conv_evict_rounds: reaped
++    try conv_conf.put(gpa, 3, .{ .last_clock = clock }); // active: kept
++
++    Lanes.reapConvConf(&conv_conf, clock);
++
++    try std.testing.expect(conv_conf.contains(1));
++    try std.testing.expect(!conv_conf.contains(2));
++    try std.testing.expect(conv_conf.contains(3));
++}
++
++test "the outlier floor is mean minus K sigmas, seeded, converging, and clamped" {
++    // the seeds are priors, not zeros: a 0.80 mean with a ~0.1-sigma spread before the request has spoken
++    try std.testing.expectApproxEqAbs(@as(f64, 0.01), conf_var_seed, 1e-12);
++    try std.testing.expectApproxEqAbs(@as(f64, 2.0), conf_outlier_sigma, 1e-12);
++    // the seeded floor: 0.80 - 2*sqrt(0.01) = 0.60
++    try std.testing.expectApproxEqAbs(@as(f64, 0.60), Lanes.outlierTau(conf_ema_seed, conf_var_seed), 1e-12);
++    // one gate-update step (variance folds the squared deviation from the PRE-update mean, then the mean moves)
++    var mean: f64 = conf_ema_seed;
++    var varr: f64 = conf_var_seed;
++    const obs: f64 = 0.95;
++    const dev = obs - mean;
++    varr = Lanes.emaStep(varr, dev * dev);
++    mean = Lanes.emaStep(mean, obs);
++    try std.testing.expectApproxEqAbs(0.01 + 0.05 * (0.15 * 0.15 - 0.01), varr, 1e-12);
++    try std.testing.expectApproxEqAbs(0.80 + 0.05 * 0.15, mean, 1e-12);
++    // a constant observation: the spread collapses and the floor rises to the mean
++    for (0..500) |_| {
++        const d = obs - mean;
++        varr = Lanes.emaStep(varr, d * d);
++        mean = Lanes.emaStep(mean, obs);
++    }
++    try std.testing.expectApproxEqAbs(@as(f64, 0.95), mean, 1e-6);
++    try std.testing.expect(varr < 1e-6);
++    // 500 steps leave sigma at ~3e-6, so the floor sits ~6e-6 below the mean
++    try std.testing.expectApproxEqAbs(@as(f64, 0.95), Lanes.outlierTau(mean, varr), 1e-5);
++    // an oscillating observation: the floor drops below zero and clamps — a spread-out context replays little
++    var mean2: f64 = conf_ema_seed;
++    var varr2: f64 = conf_var_seed;
++    for (0..500) |i| {
++        const obs2: f64 = if (i % 2 == 0) 1.0 else 0.0;
++        const d = obs2 - mean2;
++        varr2 = Lanes.emaStep(varr2, d * d);
++        mean2 = Lanes.emaStep(mean2, obs2);
++    }
++    try std.testing.expectApproxEqAbs(@as(f64, 0.0), Lanes.outlierTau(mean2, varr2), 1e-12); // mean-2*sigma < 0
++    // the upper clamp holds at the top of the scale
++    try std.testing.expectApproxEqAbs(@as(f64, 1.0), Lanes.outlierTau(1.0, 0.0), 1e-12);
++}
++
+ test "a fill_slice frame reads back as written, with the chunk on the first slice only" {
+     const gpa = std.testing.allocator;
+     var w: Wire = .{};
+@@ -3714,3 +4529,65 @@ test "passCap: resume_rows below pass_from, then pass_rows" {
+     try std.testing.expectEqual(@as(usize, model.resume_rows), ln.passCap(3 * model.resume_rows));
+     try std.testing.expectEqual(@as(usize, model.chunk_rows), ln.passCap(4 * model.resume_rows));
+ }
++
++test "the graduated depth scales with the row's deficit below tau" {
++    // at or above tau: no loops (the tau crosses the f32/f64 boundary, so cast it for the exact case)
++    const tau: f32 = 0.8;
++    try std.testing.expectEqual(@as(u8, 0), Lanes.rowDepth(@as(f64, @floatCast(tau)), tau, 2));
++    try std.testing.expectEqual(@as(u8, 0), Lanes.rowDepth(0.81, tau, 2));
++    // a row just below tau still earns one pass; a moderate deficit still earns one at N=2
++    try std.testing.expectEqual(@as(u8, 1), Lanes.rowDepth(0.799, tau, 2));
++    try std.testing.expectEqual(@as(u8, 1), Lanes.rowDepth(0.45, tau, 2)); // rel 0.4375 -> ceil(0.875)
++    // far below caps at N
++    try std.testing.expectEqual(@as(u8, 2), Lanes.rowDepth(0.1, tau, 2)); // rel 0.875 -> ceil(1.75)
++    try std.testing.expectEqual(@as(u8, 3), Lanes.rowDepth(0.0, tau, 3));
++    // a round takes the deepest row's depth; an all-confident round skips entirely
++    const confs = [_]f64{ 0.95, 0.45, 0.9 };
++    const taus = [_]f32{ 0.8, 0.8, 0.8 };
++    try std.testing.expectEqual(@as(u8, 1), Lanes.roundDepth(&confs, &taus, 2));
++    const all_up = [_]f64{ 0.95, 0.9 };
++    try std.testing.expectEqual(@as(u8, 0), Lanes.roundDepth(&all_up, taus[0..2], 2));
++    // per-row taus (an outlier floor that moved one row's tau, 0144): each row earns its depth from ITS tau and the
++    // round still takes the deepest -- a row far under a LOW floor (0.10 vs 0.30, rel 2/3) out-depths a row under
++    // the high floor, while a row just under that floor (0.29) earns the same one pass as its partner
++    const mixed_taus = [_]f32{ 0.8, 0.3 };
++    const deep_low = [_]f64{ 0.45, 0.10 };
++    try std.testing.expectEqual(@as(u8, 2), Lanes.roundDepth(&deep_low, &mixed_taus, 2));
++    const near_floor = [_]f64{ 0.45, 0.29 };
++    try std.testing.expectEqual(@as(u8, 1), Lanes.roundDepth(&near_floor, &mixed_taus, 2));
++}
++
++test "passCountFor translates the gate's extra-pass override into total passes" {
++    // 0 = no gated override: the full trained depth
++    try std.testing.expectEqual(@as(usize, 4), loop_mod.passCountFor(0, 4));
++    // k extras -> k + 1 total passes; the max deficit reaches the full trained depth
++    try std.testing.expectEqual(@as(usize, 2), loop_mod.passCountFor(1, 4));
++    try std.testing.expectEqual(@as(usize, 3), loop_mod.passCountFor(2, 4));
++    try std.testing.expectEqual(@as(usize, 4), loop_mod.passCountFor(3, 4));
++    // the mirror complement for a gated round: executed rings (extras) + mirrored rings ([k, cfg.depth-1)) = all
++    // N rings. (k = 0 sets no override: the round runs every pass and the mirror is a harmless no-op prefix.)
++    const n: usize = 3; // cfg.depth - 1 for cfg.depth = 4
++    var k: usize = 1;
++    while (k <= n) : (k += 1) {
++        const total: usize = loop_mod.passCountFor(@intCast(k), 4);
++        const executed_rings: usize = total - 1;
++        const mirrored_rings: usize = (4 - 1) - @as(usize, k);
++        try std.testing.expectEqual(n, executed_rings + mirrored_rings);
++    }
++}
++
++test "rowCert reads the configured metric" {
++    const split = [_]f32{ 0.0, @log(@as(f32, 1.0) / 3.0) }; // p1 0.75, p2 0.25 -> margin 0.5
++    try std.testing.expectApproxEqAbs(Lanes.rowConfidence(&split), Lanes.rowCert(&split, .top1), 1e-12);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.5), Lanes.rowCert(&split, .margin), 1e-6);
++    // a uniform row: top-1 low, margin 0, entropy 1 -> the entropy metric reads 0
++    const uniform = [_]f32{ 0, 0, 0, 0 };
++    try std.testing.expectApproxEqAbs(@as(f64, 0.0), Lanes.rowCert(&uniform, .entropy), 1e-9);
++    // a peaked row: every aspect near 1
++    const peaked = [_]f32{ 30.0, 0.0, 0.0 };
++    try std.testing.expect(Lanes.rowCert(&peaked, .composite) > 0.99);
++    try std.testing.expect(Lanes.rowCert(&peaked, .margin) > 0.99);
++    // composite stays inside [0, 1] on the split row
++    const comp = Lanes.rowCert(&split, .composite);
++    try std.testing.expect(comp >= 0.0 and comp <= 1.0);
++}
+diff --git a/zig/src/families/dsv41/loop.zig b/zig/src/families/dsv41/loop.zig
+index 8b3d06431..bb28f8cbd 100644
+--- a/zig/src/families/dsv41/loop.zig
++++ b/zig/src/families/dsv41/loop.zig
+@@ -2,23 +2,60 @@
+ //! and LoopCD-Hidden (arXiv:2610.02185) runtime state, TP2 weight sharding, and GPU op helpers.
+ //!
+ //! Environment switches (must match across ranks; off by default for bit-exact stock behavior):
+-//!   TF_DS_LOOP            Total core passes T (0 or 1 = stock off; 2 = R5-A 2-pass; 3 = 3-pass; max 4).
++//!   TF_DS_LOOP            Extra core passes over the baseline: 0 = stock off; 1..3 = depth 2..4 (total passes
++//!                         including the baseline). "confidence-N" (N = 1..3) probes every looping round at T=1 and
++//!                         then runs 0..N extra passes CHOSEN BY CONFIDENCE: each row's deficit below its τ sets a
++//!                         per-row depth ceil(N · (τ - c)/τ), and the round runs the deepest row's depth (0 = every
++//!                         row at or above τ skips the extra passes), so a round's loop effort scales with how far
++//!                         below τ its least-certain row sits. An unparseable value, or one above the trained depth,
++//!                         is a startup error (no silent off).
++//!   TF_DS_LOOP_CONFIDENCE_METRIC
++//!                         What the gate's row confidence c reads: "top1" (default) the softmax's top-1 probability;
++//!                         "margin" the top1-top2 probability gap; "entropy" 1 minus the vocab-normalized softmax
++//!                         entropy; "composite" the mean of the three. top-1 alone saturates near 1.0 for many rows
++//!                         and understates how certain a row really is; margin and entropy keep resolving the
++//!                         distribution's shape where top-1 cannot. The threshold, the rolling EMAs and the graduated
++//!                         depth all read whatever this metric returns.
++//!   TF_DS_LOOP_CONFIDENCE_THRESHOLD
++//!                         The confidence gate's floor: the top-1 probability a round must reach to skip its
++//!                         replay (f32 in (0, 1], default 0.9 = 90%; 0.95 reads "a >=95% confidence gate").
++//!                         "request_average" (0143) replaces the static floor with the request's rolling
++//!                         average probe confidence (an EMA seeded at 0.80, lanes.zig's conf_ema_*): the gate
++//!                         adapts to the confidence scale the current request actually shows.
++//!                         "request_outlier" (0144) sets the floor at the request's rolling mean minus K sigmas
++//!                         of its rolling variance (K = conf_outlier_sigma = 2.0; the variance EMA is seeded at
++//!                         0.01, lanes.zig's conf_var_*): only rounds holding an abnormally low-confidence
++//!                         row — below mean - K*sigma of the request's own round-confidence spread — replay.
++//!                         A tight, confident request's floor rises toward its mean; a spread-out one's drops.
++//!                         "conversation_average" / "conversation_outlier" (0145) run the same rolling EMA over
++//!                         the CONVERSATION instead of the request: it is keyed by the request's conversation
++//!                         group (the host's job.join.group, threaded to the stream) and persists across every
++//!                         turn that joins it, seeded at 0.80 on the conversation's first gated round. The floor
++//!                         then reflects the active conversation's confidence scale across its whole exchange,
++//!                         not one request's. A request with no conversation identity (grouping off, group 0)
++//!                         degrades to the per-request average.
+ //!   TF_DS_LOOP_DIR        Directory holding loop.json, entry.safetensors, core/adapter.safetensors,
+ //!                         and coda/adapter.safetensors.
+ //!   TF_DS_LOOP_CD_OMEGA   LoopCD-Hidden strength omega (f32, default 0.0; 0.3 for quantized drift recovery).
+ //!   TF_DS_LOOP_CD_REF     Reference pass for LoopCD: "prev" (s_{T-2}, default) or "first" (s_0).
+ //!   TF_DS_LOOP_ZERO       "1" zeroes entry gates (gs, gm) and all LoRA-B weights for Gate 0B identity check.
+ //!   TF_DS_LOOP_REPLAY     "0" runs the whole prefill without the CED replay tail (default: bounded replay kept).
+-//!   TF_DS_LOOP_MODE       Server-side per-request gating (parsed in server/chat.zig, needs TF_DS_LOOP >= 2 to matter):
+-//!                         "" or "always" loops on every request; "off" never (via policy); "auto", "effort",
+-//!                         "think", "effort_think" gate by thinking+effort ("margin"/"effort_margin" degrade to
+-//!                         always-with-no-margin here). effort_think: loop during the think block, off for the answer.
++//!   TF_DS_LOOP_MODE       Server-side per-request gating (resolved per request in server/chat.zig, validated at
++//!                         startup here; needs TF_DS_LOOP >= 2 to matter). "" or "always" loops on every request.
++//!                         The effort tiers gate by the request's reasoning effort and loop on the whole turn
++//!                         ("high_or_unset_effort", "high_effort", "medium_effort", "low_effort") or only inside
++//!                         the think block (the same names plus "_thinking_only"). "confidence_threshold" (plus
++//!                         "_thinking_only") loops every thinking request and requires TF_DS_LOOP=confidence-N
++//!                         (cross-checked here); which rounds replay is then the engine's confidence gate's call.
++//!                         An unknown mode is a startup error; the pre-0139 names (auto, effort, think,
++//!                         effort_think, margin, effort_margin) are gone.
+ //!   TF_DS_LORA_BF16       "1" applies the loop LoRA through fused BF16 Tensor-Core GEMMs (port of Mikehutu 0073): A/B
+ //!                         are stored BF16 with lora_scale pre-folded into B, and one to three Tensor-Core GEMMs per site
+ //!                         replace the fp32 convert + 2x sgemm + add kernels. "0" (default) keeps the fp32 path bit-exact.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
++const lanes = @import("lanes");
+ const Config = @import("config.zig").Config;
+ const max_layers = @import("config.zig").max_layers;
+ const plan = @import("plan.zig");
+@@ -28,12 +65,36 @@ const round = @import("round.zig");
+ 
+ pub const entry_eps: f32 = 1e-6;
+ pub const max_depth: usize = 4;
++/// 0147: what the confidence gate's row confidence reads. top1 alone saturates near 1.0 for many rows; margin
++/// (the top1-top2 probability gap) and 1 - normalized entropy keep resolving the distribution's shape where
++/// top-1 cannot; composite averages the three aspects.
++pub const ConfMetric = enum { top1, margin, entropy, composite };
+ pub const tile_rows: usize = 128; // >= round.max_rows (48), so decode runs untiled in 1 step (CUDA-graph safe)
+ 
+ pub const CdRef = enum { prev, first };
+ 
++/// 0147 review fix: the confidence gate's override counts the EXTRA passes a round runs (k extras; 0 = no gated
++/// override set); the forward loops count TOTAL passes (baseline + extras). This single translation keeps both
++/// consumers — model.zig's chunk loop and round.zig's recurrent core — on one convention: an override of k makes
++/// the round run k extra passes, the mirror leaves rings [k, cfg.depth-1) at base state, and an override of 0
++/// means "no gated override: run the full trained depth".
++pub fn passCountFor(override: u8, cfg_depth: usize) usize {
++    return if (override != 0) @as(usize, override) + 1 else cfg_depth;
++}
++
+ pub const EnvConfig = struct {
+     depth: usize = 1,
++    gated: bool = false, // TF_DS_LOOP=confidence-N: a looping round probes at T=1 and replays only when a row's confidence is low
++    conf_threshold: f32 = 0.9, // TF_DS_LOOP_CONFIDENCE_THRESHOLD: the gate's top-1 probability floor, in (0, 1]
++    conf_threshold_set: bool = false, // the threshold env var was set (a set-but-ungated threshold is dead config)
++    conf_adaptive: bool = false, // TF_DS_LOOP_CONFIDENCE_THRESHOLD=request_average (0143): the floor is each stream's rolling-average probe confidence, not conf_threshold
++    conf_outlier: bool = false, // TF_DS_LOOP_CONFIDENCE_THRESHOLD=request_outlier (0144): the floor is each stream's rolling mean minus K sigmas of its rolling variance (conf_outlier_sigma)
++    conf_conv_adaptive: bool = false, // TF_DS_LOOP_CONFIDENCE_THRESHOLD=conversation_average (0145): the floor is the CONVERSATION's rolling-average probe confidence (keyed by group, persisted across its turns), not conf_threshold
++    conf_conv_outlier: bool = false, // TF_DS_LOOP_CONFIDENCE_THRESHOLD=conversation_outlier (0145): the floor is the conversation's rolling mean minus K sigmas of its rolling variance
++    conf_debug: bool = false, // TF_DS_LOOP_CONFIDENCE_DEBUG: rank 0 logs every gated round's confidence diagnostic (0140)
++    state_hash: bool = false, // TF_DS_LOOP_STATE_HASH: rank 0 logs each gated round's host-side state identity (slot/extent/group/rows) — the isolation facility for gate trajectory divergence
++    conf_metric: ConfMetric = .top1, // TF_DS_LOOP_CONFIDENCE_METRIC (0147): what the gate's row confidence reads; top-1 saturates, margin/entropy/composite resolve the distribution's shape
++    mode: ?lanes.stream.LoopMode = null, // TF_DS_LOOP_MODE, parsed at startup (null = unset or empty = the default)
+     dir: ?[]const u8 = null,
+     omega: f32 = 0.0,
+     cd_ref: CdRef = .prev,
+@@ -45,11 +106,63 @@ pub const EnvConfig = struct {
+         return self.depth > 1;
+     }
+ 
+-    pub fn fromEnv() EnvConfig {
++    pub fn fromEnv() !EnvConfig {
+         var cfg: EnvConfig = .{};
+         if (std.c.getenv("TF_DS_LOOP")) |v| {
+             const s = std.mem.span(v);
+-            cfg.depth = std.fmt.parseInt(usize, s, 10) catch 1;
++            if (std.mem.startsWith(u8, s, "confidence-")) {
++                const n = std.fmt.parseInt(usize, s["confidence-".len..], 10) catch return error.BadLoopConfidence;
++                if (n < 1 or n > max_depth - 1) return error.BadLoopConfidence;
++                cfg.depth = n + 1; // N extra passes over the baseline
++                cfg.gated = true;
++            } else {
++                // Strict: N extra passes over the baseline (0 = off, depth N + 1). An unparseable value, or
++                // one above the trained depth, fails startup rather than silently turning the loop off.
++                const n = std.fmt.parseInt(usize, s, 10) catch return error.BadLoopDepth;
++                if (n > max_depth - 1) return error.BadLoopDepth;
++                cfg.depth = n + 1;
++            }
++        }
++        if (std.c.getenv("TF_DS_LOOP_CONFIDENCE_THRESHOLD")) |v| {
++            const s = std.mem.span(v);
++            if (std.mem.eql(u8, s, "request_average")) {
++                cfg.conf_adaptive = true; // 0143: the per-request rolling average is the floor; conf_threshold stays the documented static default
++            } else if (std.mem.eql(u8, s, "request_outlier")) {
++                cfg.conf_outlier = true; // 0144: the per-request mean minus K sigmas is the floor; conf_threshold stays the documented static default
++            } else if (std.mem.eql(u8, s, "conversation_average")) {
++                cfg.conf_conv_adaptive = true; // 0145: the conversation's rolling average is the floor (keyed by group, persisted across its turns); conf_threshold stays the documented static default
++            } else if (std.mem.eql(u8, s, "conversation_outlier")) {
++                cfg.conf_conv_outlier = true; // 0145: the conversation's rolling mean minus K sigmas is the floor
++            } else {
++                const t = std.fmt.parseFloat(f32, s) catch return error.BadConfThreshold;
++                if (!(t > 0.0) or t > 1.0) return error.BadConfThreshold; // (0, 1]; a NaN fails t > 0.0
++                cfg.conf_threshold = t;
++            }
++            cfg.conf_threshold_set = true;
++        }
++        if (std.c.getenv("TF_DS_LOOP_CONFIDENCE_DEBUG")) |v| {
++            const s = std.mem.span(v);
++            if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) {
++                cfg.conf_debug = true;
++            } else if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) {
++                cfg.conf_debug = false;
++            } else return error.BadConfDebug; // strict like the rest of the rework: a typo fails startup, not silence
++        }
++        if (std.c.getenv("TF_DS_LOOP_STATE_HASH")) |v| {
++            const s = std.mem.span(v);
++            if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) {
++                cfg.state_hash = true;
++            } else if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) {
++                cfg.state_hash = false;
++            } else return error.BadStateHash;
++        }
++        if (std.c.getenv("TF_DS_LOOP_CONFIDENCE_METRIC")) |v| {
++            const s = std.mem.span(v);
++            if (std.mem.eql(u8, s, "top1")) cfg.conf_metric = .top1
++            else if (std.mem.eql(u8, s, "margin")) cfg.conf_metric = .margin
++            else if (std.mem.eql(u8, s, "entropy")) cfg.conf_metric = .entropy
++            else if (std.mem.eql(u8, s, "composite")) cfg.conf_metric = .composite
++            else return error.BadConfMetric; // strict like the rest of the rework: a typo fails startup, not silence
+         }
+         if (std.c.getenv("TF_DS_LOOP_DIR")) |v| {
+             const s = std.mem.span(v);
+@@ -75,6 +188,25 @@ pub const EnvConfig = struct {
+             const s = std.mem.span(v);
+             cfg.lora_bf16 = std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+         }
++        if (std.c.getenv("TF_DS_LOOP_MODE")) |v| {
++            const s = std.mem.span(v);
++            if (s.len > 0) cfg.mode = lanes.stream.parseLoopMode(s) orelse return error.UnknownLoopMode;
++        }
++        // Cross-check the request-gating mode against the engine gate while the loop is on: a
++        // confidence-gated mode needs TF_DS_LOOP=confidence-N, and a threshold without the gate is
++        // dead config (a warning, not an error). With the loop off every mode is moot. The error
++        // names itself; fromEnv stays log-free at err level like the rest of its refusals.
++        if (cfg.enabled()) {
++            if (cfg.mode) |m| {
++                if (m.gated and !cfg.gated) return error.LoopModeNeedsConfidence;
++            }
++            if (cfg.conf_threshold_set and !cfg.gated) {
++                std.log.warn("dsv41-loop: TF_DS_LOOP_CONFIDENCE_THRESHOLD is set but TF_DS_LOOP is not confidence-N; the confidence gate is inactive", .{});
++            }
++            if (cfg.conf_debug and !cfg.gated) {
++                std.log.warn("dsv41-loop: TF_DS_LOOP_CONFIDENCE_DEBUG is set but TF_DS_LOOP is not confidence-N; the confidence diagnostics are inactive", .{});
++            }
++        }
+         return cfg;
+     }
+ };
+@@ -173,7 +305,7 @@ pub const State = struct {
+         sp: plan.Split,
+         chunk_cap: usize,
+     ) !?*State {
+-        const cfg = EnvConfig.fromEnv();
++        const cfg = try EnvConfig.fromEnv();
+         if (!cfg.enabled()) return null;
+         if (cfg.depth > max_depth) return error.UnsupportedLoopDepth;
+         if (sp.pair != null) return error.Loop2DNotPortedYet; // TP2 supported (TP4 2D future)
+@@ -334,9 +466,20 @@ pub const State = struct {
+         st.sh_act = try arena.take(chunk_cap * inter_local * 2);
+         st.sh_d_rd = try arena.take(r_max * c.hidden * 4);
+ 
++        var tau_buf: [16]u8 = undefined;
++        const tau_str: []const u8 = if (cfg.conf_adaptive)
++            "request_average"
++        else if (cfg.conf_outlier)
++            "request_outlier"
++        else if (cfg.conf_conv_adaptive)
++            "conversation_average"
++        else if (cfg.conf_conv_outlier)
++            "conversation_outlier"
++        else
++            std.fmt.bufPrint(&tau_buf, "{d:.3}", .{cfg.conf_threshold}) catch "?";
+         std.log.info(
+-            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) lora_dtype={s} scale={d:.2} omega={d:.3} ref={s} zero={} replay={} adapter={d:.1} MiB)",
+-            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, if (cfg.lora_bf16) "bf16" else "fp32", st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
++            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) lora_dtype={s} scale={d:.2} omega={d:.3} ref={s} zero={} replay={} gated={} conf_tau={s} conf_debug={} adapter={d:.1} MiB)",
++            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, if (cfg.lora_bf16) "bf16" else "fp32", st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, cfg.gated, tau_str, cfg.conf_debug, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
+         );
+         return st;
+     }
+@@ -944,6 +1087,10 @@ test "loop EnvConfig defaults are disabled (stock)" {
+     const cfg: EnvConfig = .{};
+     try std.testing.expect(!cfg.enabled());
+     try std.testing.expectEqual(@as(usize, 1), cfg.depth);
++    try std.testing.expect(!cfg.gated);
++    try std.testing.expectEqual(@as(f32, 0.9), cfg.conf_threshold);
++    try std.testing.expect(!cfg.conf_threshold_set);
++    try std.testing.expect(cfg.mode == null);
+     try std.testing.expectEqual(@as(f32, 0.0), cfg.omega);
+     try std.testing.expectEqual(CdRef.prev, cfg.cd_ref);
+     try std.testing.expect(!cfg.zero);
+@@ -951,6 +1098,311 @@ test "loop EnvConfig defaults are disabled (stock)" {
+     try std.testing.expect(!cfg.lora_bf16);
+ }
+ 
++test "TF_DS_LOOP counts extra passes over the baseline and refuses anything else" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_MODE", null);
++    const off = try EnvConfig.fromEnv();
++    try std.testing.expect(!off.enabled()); // unset: stock
++    try std.testing.expectEqual(@as(usize, 1), off.depth);
++    setEnv("TF_DS_LOOP", "0");
++    const z = try EnvConfig.fromEnv();
++    try std.testing.expect(!z.enabled()); // zero extra passes: stock off
++    try std.testing.expectEqual(@as(usize, 1), z.depth);
++    setEnv("TF_DS_LOOP", "1"); // one extra pass: depth 2 (the old "2")
++    const d2 = try EnvConfig.fromEnv();
++    try std.testing.expect(d2.enabled());
++    try std.testing.expectEqual(@as(usize, 2), d2.depth);
++    setEnv("TF_DS_LOOP", "2");
++    try std.testing.expectEqual(@as(usize, 3), (try EnvConfig.fromEnv()).depth);
++    setEnv("TF_DS_LOOP", "3"); // the trained maximum
++    const d4 = try EnvConfig.fromEnv();
++    try std.testing.expectEqual(@as(usize, 4), d4.depth);
++    // above the trained depth, unparseable, signed, empty, or spaced: startup errors (no silent off)
++    setEnv("TF_DS_LOOP", "4");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "9");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "abc");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "-1");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", " 2");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "2 ");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", null); // leave the environment as we found it
++}
++
++test "open refuses a 2D loop split before touching the GPU" {
++    // Compile guard as well as behaviour: test builds only analyse open() when a test calls it
++    // (the exe build was the only place a type error inside open() surfaced), and the refusal
++    // must happen before the null driver/engine/arena below are ever dereferenced. The 2D path
++    // is chosen over missing-TF_DS_LOOP_DIR because the latter logs at err level, which the
++    // test runner counts as a failure.
++    setEnv("TF_DS_LOOP", "1");
++    setEnv("TF_DS_LOOP_MODE", null);
++    defer setEnv("TF_DS_LOOP", null);
++    var d: cuda.Driver = undefined;
++    var e: prompt.Engine = undefined;
++    var ar: prompt.Arena = undefined;
++    const result = State.open(
++        std.testing.allocator,
++        std.testing.io,
++        &d, &e, &ar,
++        &.{},
++        0,
++        .{ .rank = 0, .world = 4, .pair = 1 },
++        0,
++    );
++    try std.testing.expectError(error.Loop2DNotPortedYet, result);
++}
++
++test "TF_DS_LOOP confidence-N gates the loop at N extra passes and refuses bad values" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
++    const off = try EnvConfig.fromEnv();
++    try std.testing.expect(!off.enabled());
++    try std.testing.expect(!off.gated);
++    setEnv("TF_DS_LOOP", "confidence-1");
++    const c1 = try EnvConfig.fromEnv();
++    try std.testing.expect(c1.enabled());
++    try std.testing.expect(c1.gated);
++    try std.testing.expectEqual(@as(usize, 2), c1.depth); // one extra pass over the baseline
++    setEnv("TF_DS_LOOP", "confidence-3");
++    const c3 = try EnvConfig.fromEnv();
++    try std.testing.expectEqual(@as(usize, 4), c3.depth);
++    try std.testing.expect(c3.gated);
++    setEnv("TF_DS_LOOP", "confidence-0");
++    try std.testing.expectError(error.BadLoopConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "confidence-4");
++    try std.testing.expectError(error.BadLoopConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "confidence-x");
++    try std.testing.expectError(error.BadLoopConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "confidence-");
++    try std.testing.expectError(error.BadLoopConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "confidence-2-extra");
++    try std.testing.expectError(error.BadLoopConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null); // leave the environment as we found it
++}
++
++test "TF_DS_LOOP_CONFIDENCE_THRESHOLD parses a (0, 1] floor and refuses anything else" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
++    const d = try EnvConfig.fromEnv();
++    try std.testing.expectEqual(@as(f32, 0.9), d.conf_threshold); // the default reads a 90% gate
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "0.95");
++    try std.testing.expectEqual(@as(f32, 0.95), (try EnvConfig.fromEnv()).conf_threshold); // the 95% gate
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "1");
++    try std.testing.expectEqual(@as(f32, 1.0), (try EnvConfig.fromEnv()).conf_threshold);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "0");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "1.5");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "-0.5");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "abc");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null); // leave the environment as we found it
++}
++
++test "TF_DS_LOOP_CONFIDENCE_THRESHOLD=request_average reads the adaptive gate and refuses near-misses" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
++    const d = try EnvConfig.fromEnv();
++    try std.testing.expect(!d.conf_adaptive); // unset: the static floor
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "request_average");
++    const a = try EnvConfig.fromEnv();
++    try std.testing.expect(a.conf_adaptive);
++    try std.testing.expect(a.conf_threshold_set); // set, so a set-but-ungated threshold still warns
++    try std.testing.expectEqual(@as(f32, 0.9), a.conf_threshold); // the static default stays documented, unused
++    // strict like the rest of the rework: case, spacing and prefixes are not the literal
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "Request_Average");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", " request_average");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "request-average");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    // hard replace (0145): the pre-rename name is gone — a startup error, not a silent alias
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "context_average");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null); // leave the environment as we found it
++}
++
++test "TF_DS_LOOP_CONFIDENCE_THRESHOLD=request_outlier reads the outlier gate and refuses near-misses" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
++    const d = try EnvConfig.fromEnv();
++    try std.testing.expect(!d.conf_outlier); // unset: the static floor
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "request_outlier");
++    const o = try EnvConfig.fromEnv();
++    try std.testing.expect(o.conf_outlier);
++    try std.testing.expect(o.conf_threshold_set); // set, so a set-but-ungated threshold still warns
++    try std.testing.expect(!o.conf_adaptive); // the two adaptive strategies are distinct
++    try std.testing.expectEqual(@as(f32, 0.9), o.conf_threshold); // the static default stays documented, unused
++    // strict like the rest of the rework: case, spacing and prefixes are not the literal
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "Request_Outlier");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", " request_outlier");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "request-outlier");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    // hard replace (0145): the pre-rename name is gone — a startup error, not a silent alias
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "outlier");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "extremes");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null); // leave the environment as we found it
++}
++
++test "TF_DS_LOOP_CONFIDENCE_THRESHOLD=conversation_average reads the conversation gate and refuses near-misses" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
++    const d = try EnvConfig.fromEnv();
++    try std.testing.expect(!d.conf_conv_adaptive); // unset: the static floor
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "conversation_average");
++    const a = try EnvConfig.fromEnv();
++    try std.testing.expect(a.conf_conv_adaptive);
++    try std.testing.expect(a.conf_threshold_set); // set, so a set-but-ungated threshold still warns
++    try std.testing.expect(!a.conf_adaptive); // the conversation and per-request strategies are distinct
++    try std.testing.expect(!a.conf_outlier);
++    try std.testing.expect(!a.conf_conv_outlier);
++    try std.testing.expectEqual(@as(f32, 0.9), a.conf_threshold); // the static default stays documented, unused
++    // strict like the rest of the rework: case, spacing and prefixes are not the literal
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "Conversation_Average");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", " conversation_average");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "conversation-average");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    // the per-request name is a distinct strategy, not a near-miss of this one
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "request_average");
++    const r = try EnvConfig.fromEnv();
++    try std.testing.expect(r.conf_adaptive);
++    try std.testing.expect(!r.conf_conv_adaptive);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null); // leave the environment as we found it
++}
++
++test "TF_DS_LOOP_CONFIDENCE_THRESHOLD=conversation_outlier reads the conversation outlier gate and refuses near-misses" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
++    const d = try EnvConfig.fromEnv();
++    try std.testing.expect(!d.conf_conv_outlier); // unset: the static floor
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "conversation_outlier");
++    const o = try EnvConfig.fromEnv();
++    try std.testing.expect(o.conf_conv_outlier);
++    try std.testing.expect(o.conf_threshold_set); // set, so a set-but-ungated threshold still warns
++    try std.testing.expect(!o.conf_conv_adaptive); // the two conversation strategies are distinct
++    try std.testing.expect(!o.conf_outlier); // and distinct from the per-request outlier
++    try std.testing.expectEqual(@as(f32, 0.9), o.conf_threshold); // the static default stays documented, unused
++    // strict like the rest of the rework: case, spacing and prefixes are not the literal
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "Conversation_Outlier");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", " conversation_outlier");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "conversation-outlier");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null); // leave the environment as we found it
++}
++
++test "TF_DS_LOOP_CONFIDENCE_DEBUG parses 0/1/true/false and refuses anything else" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", null);
++    try std.testing.expect(!(try EnvConfig.fromEnv()).conf_debug); // unset: off
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "0");
++    try std.testing.expect(!(try EnvConfig.fromEnv()).conf_debug);
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "false");
++    try std.testing.expect(!(try EnvConfig.fromEnv()).conf_debug);
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "1");
++    try std.testing.expect((try EnvConfig.fromEnv()).conf_debug);
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "true");
++    try std.testing.expect((try EnvConfig.fromEnv()).conf_debug);
++    // strict like the rest of the rework: a typo, an empty value, or a number outside 0/1 fails startup
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "2");
++    try std.testing.expectError(error.BadConfDebug, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "");
++    try std.testing.expectError(error.BadConfDebug, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "ture");
++    try std.testing.expectError(error.BadConfDebug, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", " 1");
++    try std.testing.expectError(error.BadConfDebug, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "1 ");
++    try std.testing.expectError(error.BadConfDebug, EnvConfig.fromEnv());
++    // set but ungated: dead config (a warning at startup, not an error), like the threshold
++    setEnv("TF_DS_LOOP", "1");
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "1");
++    const dead = try EnvConfig.fromEnv();
++    try std.testing.expect(dead.conf_debug);
++    try std.testing.expect(!dead.gated);
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", null); // leave the environment as we found it
++}
++
++test "TF_DS_LOOP_MODE validates at startup and cross-checks the confidence gate" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_MODE", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
++    // unset or empty: the documented default (no mode resolved)
++    try std.testing.expect((try EnvConfig.fromEnv()).mode == null);
++    setEnv("TF_DS_LOOP_MODE", "");
++    try std.testing.expect((try EnvConfig.fromEnv()).mode == null);
++    // every documented mode parses; the gated pair says so
++    const modes = [_]struct { name: []const u8, gated: bool }{
++        .{ .name = "always", .gated = false },
++        .{ .name = "high_or_unset_effort", .gated = false },
++        .{ .name = "high_or_unset_effort_thinking_only", .gated = false },
++        .{ .name = "high_effort", .gated = false },
++        .{ .name = "high_effort_thinking_only", .gated = false },
++        .{ .name = "medium_effort", .gated = false },
++        .{ .name = "medium_effort_thinking_only", .gated = false },
++        .{ .name = "low_effort", .gated = false },
++        .{ .name = "low_effort_thinking_only", .gated = false },
++        .{ .name = "confidence_threshold", .gated = true },
++        .{ .name = "confidence_threshold_thinking_only", .gated = true },
++    };
++    for (modes) |m| {
++        setEnv("TF_DS_LOOP_MODE", m.name);
++        const cfg = try EnvConfig.fromEnv();
++        try std.testing.expect(cfg.mode != null);
++        try std.testing.expectEqual(m.gated, cfg.mode.?.gated);
++    }
++    // the pre-0139 names are gone; anything else names no policy
++    const gone = [_][]const u8{ "auto", "effort", "think", "effort_think", "margin", "effort_margin", "low_confidence", "low_confidence_thinking_only", "bogus", "ALWAYS", " always" };
++    for (gone) |name| {
++        setEnv("TF_DS_LOOP_MODE", name);
++        try std.testing.expectError(error.UnknownLoopMode, EnvConfig.fromEnv());
++    }
++    // cross-check while the loop is on: a confidence-gated mode needs TF_DS_LOOP=confidence-N
++    setEnv("TF_DS_LOOP", "1");
++    setEnv("TF_DS_LOOP_MODE", "confidence_threshold");
++    try std.testing.expectError(error.LoopModeNeedsConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_MODE", "confidence_threshold_thinking_only");
++    try std.testing.expectError(error.LoopModeNeedsConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "confidence-1");
++    const pair = try EnvConfig.fromEnv(); // the intended pair: gated mode + gated engine
++    try std.testing.expect(pair.gated);
++    try std.testing.expect(pair.mode != null);
++    // a non-gated mode never trips the cross-check, gated or not
++    setEnv("TF_DS_LOOP", "1");
++    setEnv("TF_DS_LOOP_MODE", "always");
++    try std.testing.expect((try EnvConfig.fromEnv()).mode != null); // always + plain depth
++    setEnv("TF_DS_LOOP_MODE", "medium_effort_thinking_only");
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "0.95"); // set but not gated: dead config, not an error
++    const warned = try EnvConfig.fromEnv();
++    try std.testing.expect(warned.mode != null);
++    try std.testing.expect(warned.conf_threshold_set);
++    // with the loop off every mode is moot: no cross-check error
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_MODE", "confidence_threshold");
++    const moot = try EnvConfig.fromEnv();
++    try std.testing.expect(!moot.enabled());
++    try std.testing.expect(moot.mode != null);
++    setEnv("TF_DS_LOOP_MODE", null); // leave the environment as we found it
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
++}
++
+ test "isAllZeroF32 detects zeroed gate tensors" {
+     const z = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+     const nz = [_]u8{ 0, 0, 0, 0, 0, 0, 0x80, 0x3f };
+@@ -992,18 +1444,36 @@ fn setEnv(name: []const u8, value: ?[]const u8) void {
+ 
+ test "TF_DS_LORA_BF16 picks the LoRA dtype: unset is fp32, 1 and true are bf16, anything else stays fp32" {
+     setEnv("TF_DS_LORA_BF16", null);
+-    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16); // unset: the bit-exact fp32 path
++    try std.testing.expect(!(try EnvConfig.fromEnv()).lora_bf16); // unset: the bit-exact fp32 path
+     setEnv("TF_DS_LORA_BF16", "1");
+-    try std.testing.expect(EnvConfig.fromEnv().lora_bf16);
++    try std.testing.expect((try EnvConfig.fromEnv()).lora_bf16);
+     setEnv("TF_DS_LORA_BF16", "true");
+-    try std.testing.expect(EnvConfig.fromEnv().lora_bf16);
++    try std.testing.expect((try EnvConfig.fromEnv()).lora_bf16);
+     setEnv("TF_DS_LORA_BF16", "0");
+-    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16);
++    try std.testing.expect(!(try EnvConfig.fromEnv()).lora_bf16);
+     setEnv("TF_DS_LORA_BF16", "");
+-    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16);
++    try std.testing.expect(!(try EnvConfig.fromEnv()).lora_bf16);
+     setEnv("TF_DS_LORA_BF16", "2");
+-    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16); // unknown: the fp32 default
++    try std.testing.expect(!(try EnvConfig.fromEnv()).lora_bf16); // unknown: the fp32 default
+     setEnv("TF_DS_LORA_BF16", "TRUE");
+-    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16); // exact match only
++    try std.testing.expect(!(try EnvConfig.fromEnv()).lora_bf16); // exact match only
+     setEnv("TF_DS_LORA_BF16", null); // leave the environment as we found it
+ }
++
++test "TF_DS_LOOP_CONFIDENCE_METRIC parses strictly" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_METRIC", null);
++    const d = try EnvConfig.fromEnv();
++    try std.testing.expectEqual(ConfMetric.top1, d.conf_metric); // the default reads top-1
++    setEnv("TF_DS_LOOP_CONFIDENCE_METRIC", "margin");
++    try std.testing.expectEqual(ConfMetric.margin, (try EnvConfig.fromEnv()).conf_metric);
++    setEnv("TF_DS_LOOP_CONFIDENCE_METRIC", "entropy");
++    try std.testing.expectEqual(ConfMetric.entropy, (try EnvConfig.fromEnv()).conf_metric);
++    setEnv("TF_DS_LOOP_CONFIDENCE_METRIC", "composite");
++    try std.testing.expectEqual(ConfMetric.composite, (try EnvConfig.fromEnv()).conf_metric);
++    setEnv("TF_DS_LOOP_CONFIDENCE_METRIC", "Top1");
++    try std.testing.expectError(error.BadConfMetric, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_METRIC", "top 1");
++    try std.testing.expectError(error.BadConfMetric, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_METRIC", null); // leave the environment as we found it
++}
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index f8e016ca6..3d8bae9ca 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -191,6 +191,7 @@ pub const Model = struct {
+     ids64: []i64,
+     vocab: usize,
+     logits: []f32, // round.max_rows rows of logits on the host
++    conf_pass_host: []f32 = &.{}, // 0142: the per-pass confidence probe's logits ([cfg.depth][round_rows, vocab] on the host; empty unless the gated loop runs with TF_DS_LOOP_CONFIDENCE_DEBUG)
+     amax: u64, // u32 [round.max_rows]: a round's greedy tokens on the device (roundArgmax)
+     amax_host: [round.max_rows]u32 = undefined,
+     top_vals: u64, // f32 [round.max_rows * 64]: GPU top candidates (roundTopCandidates)
+@@ -555,6 +556,11 @@ pub const Model = struct {
+         m.ids64 = try a.alloc(i64, chunk_rows);
+         m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
+         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
++        // 0142: the per-pass confidence probe's host storage (only the diagnostics' configuration pays for it):
++        // [cfg.depth][round_rows, vocab], mirroring the device blocks round.zig's probe writes
++        if (m.loop) |lp| {
++            if (lp.cfg.gated and lp.cfg.conf_debug) m.conf_pass_host = try a.alloc(f32, lp.cfg.depth * o.round_rows * m.vocab);
++        }
+         if (mode != .off or window != pool) m.notePlan(mode, pl);
+         return m;
+     }
+@@ -1535,6 +1541,10 @@ pub const Model = struct {
+             if (lo != 0 or hi != c.layers) return error.BadSlice;
+         } else if (hi <= lo or hi > c.layers) return error.BadSlice;
+         if (lo == 0) {
++            // 0147 review fix: a chunk's first slice starts a prefill — run it at the full trained depth; a previous
++            // round's gated override must not leak into prefill (the gate only sets the override for gated replays,
++            // which never reach sliceRun)
++            m.rd.loop_depth_override = 0;
+             m.dropChunk();
+             try m.openChunk(seq, args);
+         } else if (!rs.live or rs.next != lo or seq.len != rs.args.start + rs.args.n) return error.BadSlice;
+@@ -1552,7 +1562,11 @@ pub const Model = struct {
+             }
+             try e.ops.copyRows(e.s, ch.h, row_h, loop_state.ch_anchor_h, row_h, row_h, cn);
+             try e.ops.copyRows(e.s, ch.pre, row_p, loop_state.ch_anchor_pre, row_p, row_p, cn);
+-            for (0..loop_state.cfg.depth) |p| {
++            // 0147: the confidence gate's graduated depth — a round runs 0..cfg.depth-1 extra passes chosen by
++            // confidence (lanes.zig's gate sets rd.loop_depth_override on both ranks); 0 = the full trained depth.
++            // passCountFor translates the gate's extra-pass count into the total passes this loop runs.
++            const depth_now: usize = loop_mod.passCountFor(m.rd.loop_depth_override, loop_state.cfg.depth);
++            for (0..depth_now) |p| {
+                 if (p >= 1) {
+                     try loop_state.applyWorkspaceEntry(e, p, loop_state.ch_anchor_h, ch.h, ch.h_alt, cn);
+                     std.mem.swap(u64, &ch.h, &ch.h_alt);
+@@ -1582,7 +1596,7 @@ pub const Model = struct {
+                 if (loop_state.cfg.omega != 0.0) {
+                     if (loop_state.cfg.cd_ref == .first and p == 0) {
+                         try e.ops.copyRows(e.s, ch.h, row_h, loop_state.ch_s_first, row_h, row_h, cn);
+-                    } else if (loop_state.cfg.cd_ref == .prev and p + 2 == loop_state.cfg.depth) {
++                    } else if (loop_state.cfg.cd_ref == .prev and p + 2 == depth_now) {
+                         try e.ops.copyRows(e.s, ch.h, row_h, loop_state.ch_s_prev, row_h, row_h, cn);
+                     }
+                 }
+@@ -1597,7 +1611,7 @@ pub const Model = struct {
+                 m.rs.reset();
+                 return .encoder_only;
+             }
+-            if (loop_state.cfg.depth >= 2 and loop_state.cfg.omega != 0.0) {
++            if (depth_now >= 2 and loop_state.cfg.omega != 0.0) {
+                 const ref_h = if (loop_state.cfg.cd_ref == .first) loop_state.ch_s_first else loop_state.ch_s_prev;
+                 try loop_state.applyLoopCd(e, ch.h, ref_h, ch.h_alt, cn);
+                 std.mem.swap(u64, &ch.h, &ch.h_alt);
+@@ -1650,6 +1664,12 @@ pub const Model = struct {
+         const t0 = m.now();
+         m.rd.loop_on = loop_on;
+         m.rd.fast_head_k = fast_head_k;
++        // 0142: the per-pass confidence probe — a gated loop's rounds under TF_DS_LOOP_CONFIDENCE_DEBUG, on the
++        // full-head path alone (the gate's replay rounds always run fast_head_k = 0, so the flag is off only for
++        // fast-head rounds, which keep the packed head's kernel sequence the graph capture expects)
++        var conf_probe = false;
++        if (m.loop) |lp| conf_probe = lp.cfg.gated and lp.cfg.conf_debug;
++        m.rd.conf_pass_probe = loop_on and fast_head_k == 0 and conf_probe;
+         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null);
+         if (m.prof) {
+             m.t_enqueue = m.now() - t0;
+@@ -1685,6 +1705,31 @@ pub const Model = struct {
+         if (m.prof) m.t_absorb = m.now() - t1;
+     }
+ 
++    /// TF_DS_LOOP's confidence gate (Track-2A, ported from Mikehutu 0070): a round the gate skips keeps its base
++    /// ring's state, but the pass rings still hold the previous round's — mirror the base ring's rows into every
++    /// pass ring at the round's positions, so the next round's passes all continue from the same state. The copies
++    /// enqueue on the round's stream, ordered before the next round's kernels.
++    pub fn mirrorPassRingsFrom(m: *Model, rows: round.Rows, from: usize) !void {
++        const lp = m.loop orelse return;
++        const rs: usize = m.eng.c.window + prompt.ring_extra;
++        const row_bytes: usize = m.eng.c.head_dim * 2;
++        for (0..rows.ids.len) |i| {
++            const slot: usize = @intCast(if (rows.slots) |sl| sl[i] else 0);
++            const p: usize = @intCast(@mod(rows.pos[i], @as(i64, @intCast(rs))));
++            const off: usize = (slot * rs + p) * row_bytes;
++            for (from..lp.cfg.depth - 1) |pi| {
++                for (lp.core_start..lp.core_end) |li| {
++                    try m.eng.d.check(m.eng.d.api.cuMemcpyDtoDAsync_v2(
++                        lp.pass_rings[pi][li] + off,
++                        m.rings[li] + off,
++                        row_bytes,
++                        m.stream.handle,
++                    ), "cuMemcpyDtoDAsync");
++                }
++            }
++        }
++    }
++
+     /// The rounds' GPU clocks (a profile): the forward's start and each stretch's ends, for its gaps.
+     pub fn useClock(m: *Model, marks: u8) !void {
+         m.rd.clk_marks = marks == 1 or marks == 3;
+@@ -1792,6 +1837,23 @@ pub const Model = struct {
+         return m.logits[0 .. R * m.vocab];
+     }
+ 
++    /// 0142: the per-pass confidence probe's logits on the host: pass p's gathered head rows (R rows of the
++    /// vocabulary), one DtoH per pass, after the round's forward completed. The host view is
++    /// [n_passes][round_rows, vocab]: pass p's row r at p * round_rows * vocab + r * vocab.
++    pub fn roundConfPassLogits(m: *Model, R: usize, n_passes: usize) ![]const f32 {
++        const d = m.ctx.d;
++        try m.stream.synchronize();
++        const stride = m.eng.round_rows * m.vocab;
++        for (0..n_passes) |p| {
++            try d.check(d.api.cuMemcpyDtoH_v2(
++                m.conf_pass_host[p * stride ..].ptr,
++                m.rd.conf_pass_logits + @as(u64, @intCast(p * stride * 4)),
++                R * m.vocab * 4,
++            ), "cuMemcpyDtoH");
++        }
++        return m.conf_pass_host[0 .. n_passes * stride];
++    }
++
+     /// One row of the round's logits on the host, in logits[0..vocab] (a redraw after a round drawn on the device).
+     pub fn rowLogitsHost(m: *Model, row: usize) ![]const f32 {
+         const d = m.ctx.d;
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index c13d043c5..43cc3aa97 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -209,6 +209,16 @@ pub const Round = struct {
+     taps: u64, // bf16 [R, taps * D]
+     // Per-request recurrent-loop flag for the dual-graph capture: carried in Graphs.Key.mode bit 7.
+     loop_on: bool = true,
++    // 0147: the confidence gate's graduated per-round loop depth: 0 = the full trained depth (cfg.depth);
++    // 1..cfg.depth-1 = a partial replay running exactly that many extra passes. Set by the gate on both ranks
++    // at the round's confidence_step; the forward's pass loop reads it.
++    loop_depth_override: u8 = 0,
++    // 0142: the per-pass confidence probe (TF_DS_LOOP_CONFIDENCE_DEBUG on a confidence-gated loop): every pass's
++    // core-exit hidden state gets the head, and the gathered logits land in conf_pass_logits ([cfg.depth][R, vocab]
++    // fp32, allocated only when the probe can run) for the gate's per-pass confidence curve. verifyMode sets the
++    // flag per round; the stretch reads it.
++    conf_pass_probe: bool = false,
++    conf_pass_logits: u64 = 0,
+     // wo_a's suh concatenated a layer (wo_a_rot: torch.cat of the slices' suh, cached on the layer)
+     wo_suh: []u64,
+     sink: tri_hc.Sink,
+@@ -431,6 +441,11 @@ pub const Round = struct {
+         rd.hl = try a.take(R * w.head.n * 4);
+         rd.hg = try a.take(e.world * R * hh * 4);
+         rd.logits = try a.take(R * e.world * hh * 4);
++        rd.conf_pass_logits = 0;
++        if (e.loop) |lp| {
++            // 0142: the probe's per-pass logit blocks (only the diagnostics' configuration pays for them)
++            if (lp.cfg.gated and lp.cfg.conf_debug) rd.conf_pass_logits = try a.take(lp.cfg.depth * R * e.world * hh * 4);
++        }
+         rd.head_local_topk = try a.take(e.world * max_rows * 2 * head_topk_k * 4);
+         rd.fast_head_k = 0;
+         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
+@@ -1814,8 +1829,11 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+             try e.ops.copyRows(e.s, h, row_h, lp.rd_anchor_h, row_h, row_h, R);
+             try e.ops.copyRows(e.s, pre, row_p, lp.rd_anchor_pre, row_p, row_p, R);
+ 
+-            // 2. Recurrent core passes p = 0 .. depth - 1 over [core_start, core_end)
+-            for (0..lp.cfg.depth) |p| {
++            // 2. Recurrent core passes p = 0 .. depth_now - 1 over [core_start, core_end)
++            // 0147 review fix: depth_now is the gated round's TOTAL passes — the gate's override counts extra
++            // passes and passCountFor translates (k extras -> k + 1 total); 0 = the full trained depth.
++            const depth_now: usize = loop_mod.passCountFor(rd.loop_depth_override, lp.cfg.depth);
++            for (0..depth_now) |p| {
+                 if (p >= 1) {
+                     try lp.applyWorkspaceEntry(e, p, lp.rd_anchor_h, h, spare, R);
+                     std.mem.swap(u64, &h, &spare);
+@@ -1829,17 +1847,32 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+                     try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+                     pending = null;
+                 }
++                if (rd.conf_pass_probe) {
++                    // 0142: this pass's core-exit confidence probe — the head over the pass's hidden state, gathered
++                    // across ranks into the pass's block of conf_pass_logits. The final head recomputes xc/hl/hg after
++                    // the loop, so reusing them here is safe; the flag is only set on the full-head path (a replay
++                    // round's fast_head_k is 0), and the per-pass block stride is the engine's fixed round_rows, so
++                    // rounds of different row counts never overlap. What the probe reads is the core-exit hidden
++                    // state: LoopCD and the coda refine the final logits on top of the last pass, not these.
++                    const hn_p: usize = w.head.n;
++                    const hh_p: usize = if (e.two) |tw| tw.hw[0] + tw.hw[1] else hn_p;
++                    try tri_basic.collapseNorm(t, h, pre, w.norm, rd.xc, c.eps, R, d);
++                    try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{rd.hl}, &.{hn_p}, &.{.f32});
++                    if (e.two) |tw| try tw.quarters(e, rd.hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(rd.hl, rd.hg, R * hn_p);
++                    const dst_p = rd.conf_pass_logits + @as(u64, @intCast(p)) * @as(u64, @intCast(e.round_rows * e.world * hh_p * 4));
++                    for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh_p * 4, hh_p * 4, dst_p + k * hh_p * 4, e.world * hh_p * 4, hh_p * 4, R);
++                }
+                 if (lp.cfg.omega != 0.0) {
+                     if (lp.cfg.cd_ref == .first and p == 0) {
+                         try e.ops.copyRows(e.s, h, row_h, lp.rd_s_first, row_h, row_h, R);
+-                    } else if (lp.cfg.cd_ref == .prev and p + 2 == lp.cfg.depth) {
++                    } else if (lp.cfg.cd_ref == .prev and p + 2 == depth_now) {
+                         try e.ops.copyRows(e.s, h, row_h, lp.rd_s_prev, row_h, row_h, R);
+                     }
+                 }
+             }
+ 
+             // 3. Optional LoopCD-Hidden contrast before coda layer core_end (L36)
+-            if (lp.cfg.depth >= 2 and lp.cfg.omega != 0.0) {
++            if (depth_now >= 2 and lp.cfg.omega != 0.0) {
+                 const ref_h = if (lp.cfg.cd_ref == .first) lp.rd_s_first else lp.rd_s_prev;
+                 try lp.applyLoopCd(e, h, ref_h, spare, R);
+                 std.mem.swap(u64, &h, &spare);
+diff --git a/zig/src/families/dsv41/weights.zig b/zig/src/families/dsv41/weights.zig
+index 2071d99d8..4f106286e 100644
+--- a/zig/src/families/dsv41/weights.zig
++++ b/zig/src/families/dsv41/weights.zig
+@@ -671,7 +671,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
+     w.vocab_hi = vr[1];
+     w.layers = try gpa.alloc(Layer, c.layers);
+     var nb: [64]u8 = undefined;
+-    const loop_on = loop_mod.EnvConfig.fromEnv().enabled();
++    const loop_on = (try loop_mod.EnvConfig.fromEnv()).enabled();
+     for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts, loop_on and i >= 24);
+     if (dspark and c.dspark_block > 0) {
+         const blocks = try gpa.alloc(Layer, c.draft_layers);
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 0ed87fdc4..0dc18074f 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -158,7 +158,7 @@ fn effortRank(effort: ?[]const u8) i32 {
+ }
+ 
+ /// Resolves the per-request loop_policy (lanes.stream.LoopPolicy's u8: 0=always, 1=off, 2=think_only,
+-/// 3=low_confidence, 4=low_confidence_thinking_only) from TF_DS_LOOP_MODE. Startup has already refused a
++/// 3=confidence_threshold, 4=confidence_threshold_thinking_only) from TF_DS_LOOP_MODE. Startup has already refused a
+ /// mode string that names nothing (loop.zig's fromEnv validates at load), so an unknown mode here resolves
+ /// defensively to off. The confidence modes loop every thinking request; the engine's confidence gate
+ /// (TF_DS_LOOP=confidence-N) decides each round's depth, not this policy.
+@@ -176,16 +176,16 @@ fn resolveLoopPolicy(thinking: bool, effort: ?[]const u8) u8 {
+         .high_effort => effortRank(effort) >= 4,
+         .medium_effort => effortRank(effort) >= 3,
+         .low_effort => effortRank(effort) >= 2,
+-        .low_confidence => true,
++        .confidence_threshold => true,
+     };
+     if (!on) return @intFromEnum(api.LoopPolicy.off);
+     // 0147 review fix: the confidence-gated think-scope pair is its own policy (4 = confidence_think);
+-    // short-circuiting on think_only alone made low_confidence_thinking_only log as plain "think"
+-    if (lm.think_only) return if (lm.kind == .low_confidence)
+-        @intFromEnum(api.LoopPolicy.low_confidence_thinking_only)
++    // short-circuiting on think_only alone made confidence_threshold_thinking_only log as plain "think"
++    if (lm.think_only) return if (lm.kind == .confidence_threshold)
++        @intFromEnum(api.LoopPolicy.confidence_threshold_thinking_only)
+     else
+         @intFromEnum(api.LoopPolicy.think_only);
+-    return if (lm.kind == .low_confidence) @intFromEnum(api.LoopPolicy.low_confidence) else @intFromEnum(api.LoopPolicy.always);
++    return if (lm.kind == .confidence_threshold) @intFromEnum(api.LoopPolicy.confidence_threshold) else @intFromEnum(api.LoopPolicy.always);
+ }
+ 
+ fn loopPolicyLabel(p: u8) []const u8 {
+@@ -992,14 +992,14 @@ test "TF_DS_LOOP_MODE resolves every documented loop-policy mode" {
+     // an unrecognized effort string ranks below every tier (it is not "unset" either)
+     setEnv("TF_DS_LOOP_MODE", "low_effort");
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "ultra"));
+-    // "low_confidence" (the old margin): every thinking request loops, engine-gated; the effort gate is gone
+-    setEnv("TF_DS_LOOP_MODE", "low_confidence");
++    // "confidence_threshold" (the old margin): every thinking request loops, engine-gated; the effort gate is gone
++    setEnv("TF_DS_LOOP_MODE", "confidence_threshold");
+     try std.testing.expectEqual(@as(u8, 3), resolveLoopPolicy(true, "high"));
+     try std.testing.expectEqual(@as(u8, 3), resolveLoopPolicy(true, "low"));
+     try std.testing.expectEqual(@as(u8, 3), resolveLoopPolicy(true, null));
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "high"));
+-    // "low_confidence_thinking_only": the think-scope pair
+-    setEnv("TF_DS_LOOP_MODE", "low_confidence_thinking_only");
++    // "confidence_threshold_thinking_only": the think-scope pair
++    setEnv("TF_DS_LOOP_MODE", "confidence_threshold_thinking_only");
+     try std.testing.expectEqual(@as(u8, 4), resolveLoopPolicy(true, "low"));
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "low"));
+     // an unknown mode resolves defensively to off (startup refuses it first); the match is exact
+-- 
+2.56.1
+
