@@ -1,0 +1,94 @@
+# dsv41: load the DeepSeek-V4.1-Flash 1214 EXL3 v3 pack (Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw).
+#
+# The 1214 pack stores its float linears as F16 `.weight` tensors (attn.compressor.wkv/wgate and attn.indexer.wk
+# whole, engram.wkv [25600, 6144] split by input rows across the ranks) and renames the MTP markov head's tensors
+# markov_w1/markov_w2 (were embed/head). zig/patches-inputs/0003 writes the float linears into the rank cache as
+# BF16 (`name|torch.bfloat16` whole, `prefix|cols|rows|w` a rank's block); this patch looks both keys up and runs them
+# on the mixed-pack cuBLAS BF16 path (`mixed pack: 13 float linears`), and takes either markov name. Older packs
+# load as before: the new keys are only tried after the existing ones miss.
+diff --git a/zig/src/families/dsv41/plan.zig b/zig/src/families/dsv41/plan.zig
+index 3c6a4d5..6055917 100644
+--- a/zig/src/families/dsv41/plan.zig
++++ b/zig/src/families/dsv41/plan.zig
+@@ -106,6 +106,7 @@ pub fn plainKey(buf: []u8, tensor: []const u8, dtype: ?DType) ![]const u8 {
+     const t = if (dtype) |d| switch (d) {
+         .f32 => "torch.float32",
+         .f16 => "torch.float16",
++        .bf16 => "torch.bfloat16",
+         else => return error.UnsupportedDType,
+     } else "None";
+     return std.fmt.bufPrint(buf, "{s}|{s}", .{ tensor, t });
+diff --git a/zig/src/families/dsv41/weights.zig b/zig/src/families/dsv41/weights.zig
+index 4f10628..faa421d 100644
+--- a/zig/src/families/dsv41/weights.zig
++++ b/zig/src/families/dsv41/weights.zig
+@@ -370,12 +370,27 @@ const Loader = struct {
+         L.span = &.{};
+     }
+ 
++    /// plain(first, None), or plain(second, None) when the source has only that (the 1214 pack's markov_w1 / w2).
++    fn plainEither(L: *Loader, first: []const u8, second: []const u8) !u64 {
++        var kb: [256]u8 = undefined;
++        if (!L.has(try plan.plainKey(&kb, first, null), first) and L.has(try plan.plainKey(&kb, second, null), second)) return L.plain(second, null);
++        return L.plain(first, null);
++    }
++
+     /// plain(name, dtype).cuda(): the entry as it is.
+     fn plain(L: *Loader, tensor: []const u8, dtype: ?rank_cache.DType) !u64 {
+         var kb: [256]u8 = undefined;
+         return L.upload(tensor, try L.entry(try plan.plainKey(&kb, tensor, dtype)));
+     }
+ 
++    /// Whether the rank cache's index holds `key` (false when loading from the checkpoint).
++    fn cached(L: *const Loader, key: []const u8) bool {
++        return switch (L.src) {
++            .cache => |c| c.index.get(key) != null,
++            .shards => false,
++        };
++    }
++
+     /// Whether the source holds `key` (the cache's index, or the checkpoint's header by the tensor's name).
+     fn has(L: *const Loader, key: []const u8, name: []const u8) bool {
+         return switch (L.src) {
+@@ -415,12 +430,21 @@ const Loader = struct {
+     fn linear(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
+         var kb: [256]u8 = undefined;
+         var nb: [256]u8 = undefined;
+-        if (cols == null and rows == null) {
++        {
+             var pb: [256]u8 = undefined;
+             var pbk: [256]u8 = undefined;
+             const name = try std.fmt.bufPrint(&pb, "{s}.weight", .{prefix});
+-            const key = try plan.plainKey(&pbk, name, null);
+-            if (L.has(key, name)) return L.plainLinear(name, key);
++            if (cols == null and rows == null) {
++                const key = try plan.plainKey(&pbk, name, null);
++                if (L.has(key, name)) return L.plainLinear(name, key);
++                // the 1214 v3 pack's F16 float linears, rounded to BF16 by the rank cache tool
++                const k16 = try plan.plainKey(&pbk, name, .bf16);
++                if (L.cached(k16)) return L.plainLinear(name, k16);
++            } else {
++                // a split float linear (the 1214 v3 pack's Engram wkv): this rank's [cols, rows] block in BF16
++                const kw = try plan.partKey(&pbk, prefix, cols, rows, "w");
++                if (L.cached(kw)) return L.plainLinear(name, kw);
++            }
+         }
+         const tr = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "tr"));
+         const t = try L.shape(try plan.partKey(&kb, prefix, cols, rows, "tr"));
+@@ -682,13 +706,14 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
+         var lb: [64]u8 = undefined;
+         const last = try std.fmt.bufPrint(&lb, "mtp.{d}", .{c.draft_layers - 1});
+         var tb: [128]u8 = undefined;
++        var tb2: [128]u8 = undefined;
+         w.dspark = .{
+             .blocks = blocks,
+             .main_proj = try L.linear("mtp.0.main_proj", null, null),
+             .main_norm = try L.plain("mtp.0.main_norm.weight", null),
+             .norm = try L.plain(try std.fmt.bufPrint(&tb, "{s}.norm.weight", .{last}), null),
+-            .markov_embed = try L.plain(try std.fmt.bufPrint(&tb, "{s}.markov_head.embed.weight", .{last}), null),
+-            .markov_head = try L.plain(try std.fmt.bufPrint(&tb, "{s}.markov_head.head.weight", .{last}), null),
++            .markov_embed = try L.plainEither(try std.fmt.bufPrint(&tb, "{s}.markov_head.embed.weight", .{last}), try std.fmt.bufPrint(&tb2, "{s}.markov_head.markov_w1.weight", .{last})),
++            .markov_head = try L.plainEither(try std.fmt.bufPrint(&tb, "{s}.markov_head.head.weight", .{last}), try std.fmt.bufPrint(&tb2, "{s}.markov_head.markov_w2.weight", .{last})),
+             .conf = try L.plain(try std.fmt.bufPrint(&tb, "{s}.confidence_head.proj.weight", .{last}), null),
+         };
+     }

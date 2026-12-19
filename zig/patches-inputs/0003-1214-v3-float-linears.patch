@@ -1,0 +1,208 @@
+# rank cache: write the DeepSeek-V4.1-Flash 1214 EXL3 v3 pack's float linears and markov head.
+#
+# A float linear stored as F16 `.weight` is planned as a plain entry rounded to BF16 (round to nearest even through
+# the exact f32, torch's .to(torch.bfloat16)): whole as `name|torch.bfloat16`, split (Engram wkv) as
+# `prefix|cols|rows|w`, the rank's [cols, rows] block of the [n, k] matrix. BF16 `.weight` linears (EAQ v1.1) keep
+# their `name|None` entries; split BF16 linears now take the `w` block too. The MTP head's markov_w1/markov_w2 are
+# taken when embed/head are absent. Pairs with zig/patches/0140. Test: checkpoint.zig, F16 whole and block reads.
+diff --git a/zig/src/families/dsv41/checkpoint.zig b/zig/src/families/dsv41/checkpoint.zig
+index f7770d2..a0a4c9c 100644
+--- a/zig/src/families/dsv41/checkpoint.zig
++++ b/zig/src/families/dsv41/checkpoint.zig
+@@ -83,7 +83,7 @@ const Key = struct {
+             f[n] = x;
+         }
+         if (n == 2) {
+-            const d: ?DType = if (std.mem.eql(u8, f[1], "None")) null else if (std.mem.eql(u8, f[1], "torch.float32")) .f32 else if (std.mem.eql(u8, f[1], "torch.float16")) .f16 else return error.BadKey;
++            const d: ?DType = if (std.mem.eql(u8, f[1], "None")) null else if (std.mem.eql(u8, f[1], "torch.float32")) .f32 else if (std.mem.eql(u8, f[1], "torch.float16")) .f16 else if (std.mem.eql(u8, f[1], "torch.bfloat16")) .bf16 else return error.BadKey;
+             return .{ .name = f[0], .dtype = d };
+         }
+         if (n != 4) return error.BadKey;
+@@ -119,7 +119,7 @@ const Source = struct { t: st.Tensor, name: []const u8 };
+ 
+ fn source(sh: *const Shards, k: Key, buf: []u8) !Source {
+     const name = if (!k.exl3) k.name else blk: {
+-        const tail = if (std.mem.eql(u8, k.part, "tr")) "trellis" else if (std.mem.eql(u8, k.part, "suh")) "suh" else if (std.mem.eql(u8, k.part, "svh")) "svh" else return error.BadKey;
++        const tail = if (std.mem.eql(u8, k.part, "tr")) "trellis" else if (std.mem.eql(u8, k.part, "suh")) "suh" else if (std.mem.eql(u8, k.part, "svh")) "svh" else if (std.mem.eql(u8, k.part, "w")) "weight" else return error.BadKey;
+         break :blk try std.fmt.bufPrint(buf, "{s}.{s}", .{ k.name, tail });
+     };
+     return .{ .t = sh.get(name) orelse return error.MissingTensor, .name = name };
+@@ -132,7 +132,14 @@ pub fn describe(sh: *const Shards, key: []const u8) !Slice {
+     const s = try source(sh, k, &buf);
+     var out: Slice = .{ .dtype = try dtypeOf(s.t.dtype), .rank = s.t.rank, .shape = s.t.shape, .bytes = 0 };
+     if (k.dtype) |d| out.dtype = d;
+-    if (k.exl3) {
++    if (k.exl3 and std.mem.eql(u8, k.part, "w")) {
++        // a float linear's [n, k] `.weight` (the 1214 pack's split Engram wkv): the rank's output columns (rows of
++        // the matrix) and input rows (its columns), in bf16
++        if (s.t.rank != 2) return error.UnexpectedTensor;
++        out.dtype = .bf16;
++        if (k.cols) |c| out.shape[0] = c[1] - c[0];
++        if (k.rows) |r| out.shape[1] = r[1] - r[0];
++    } else if (k.exl3) {
+         if (std.mem.eql(u8, k.part, "tr")) {
+             if (k.rows) |r| out.shape[0] = (r[1] - r[0]) / 16;
+             if (k.cols) |c| out.shape[1] = (c[1] - c[0]) / 16;
+@@ -180,8 +187,24 @@ pub fn readFrom(sh: *const Shards, key: []const u8, bytes: ?[]const u8, out: []u
+         if (k.dtype == null or k.dtype.? == from) return @memcpy(out, t.bytes);
+         if (from == .f16 and k.dtype.? == .f32) return widenHalf(t.bytes, out);
+         if (from == .bf16 and k.dtype.? == .f32) return widenBFloat(t.bytes, out);
++        if (from == .f16 and k.dtype.? == .bf16) return narrowHalf(t.bytes, out);
+         return error.UnsupportedConversion;
+     }
++    if (std.mem.eql(u8, k.part, "w")) {
++        const from = try dtypeOf(t.dtype);
++        if (from != .f16 and from != .bf16) return error.UnsupportedConversion;
++        const kk = t.dim(1);
++        const c0 = if (k.cols) |c| c[0] else 0;
++        const r0 = if (k.rows) |r| r[0] else 0;
++        const nsel = want.shape[0];
++        const ksel = want.shape[1];
++        for (0..nsel) |i| {
++            const src = t.bytes[((c0 + i) * kk + r0) * 2 ..][0 .. ksel * 2];
++            const dst = out[i * ksel * 2 ..][0 .. ksel * 2];
++            if (from == .bf16) @memcpy(dst, src) else narrowHalf(src, dst);
++        }
++        return;
++    }
+     const es = (try dtypeOf(t.dtype)).size();
+     if (std.mem.eql(u8, k.part, "tr")) {
+         const row = t.dim(1) * t.dim(2) * es; // one K tile row: every N tile's words
+@@ -202,6 +225,17 @@ pub fn readFrom(sh: *const Shards, key: []const u8, bytes: ?[]const u8, out: []u
+     @memcpy(out, t.bytes);
+ }
+ 
++/// f16 -> bf16, rounded to nearest even through the exact f32 (torch's .to(torch.bfloat16) of an f16 tensor).
++fn narrowHalf(src: []const u8, out: []u8) void {
++    const n = src.len / 2;
++    for (0..n) |i| {
++        const h: f16 = @bitCast(std.mem.readInt(u16, src[2 * i ..][0..2], .little));
++        const bits: u32 = @bitCast(@as(f32, h));
++        const b: u16 = if (std.math.isNan(h)) @truncate((bits >> 16) | 0x40) else @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
++        std.mem.writeInt(u16, out[2 * i ..][0..2], b, .little);
++    }
++}
++
+ /// f16 -> f32, exact (the loader's .to(torch.float32) of an f16 tensor).
+ fn widenHalf(src: []const u8, out: []u8) void {
+     const n = src.len / 2;
+@@ -318,3 +352,40 @@ test "column, row and whole slices of a toy trellis and its scales" {
+     const h0: f16 = @bitCast(std.mem.readInt(u16, body[224..226], .little));
+     try std.testing.expectEqual(@as(f32, h0), @as(f32, @bitCast(std.mem.readInt(u32, wide[0..4], .little))));
+ }
++
++test "an F16 float linear read as BF16, whole and as a rank's [cols, rows] block, rounds as torch does" {
++    const a = std.testing.allocator;
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{ .iterate = true });
++    defer tmp.cleanup();
++    // F16 [3, 4] (n 3, k 4): 1.0, ties to even (down and up), f16 max, the smallest subnormal, NaN, -inf, -0, -2,
++    // ~1/3, the smallest normal, +inf
++    const vals = [12]u16{ 0x3C00, 0x3C04, 0x3C0C, 0x7BFF, 0x0001, 0x7E00, 0xFC00, 0x8000, 0xC000, 0x3555, 0x0400, 0x7C00 };
++    const want = [12]u16{ 0x3F80, 0x3F80, 0x3F82, 0x4780, 0x3380, 0x7FC0, 0xFF80, 0x8000, 0xC000, 0x3EAB, 0x3880, 0x7F80 };
++    var body: [24]u8 = undefined;
++    for (vals, 0..) |v, i| std.mem.writeInt(u16, body[2 * i ..][0..2], v, .little);
++    const json = "{\"e.wkv.weight\":{\"dtype\":\"F16\",\"shape\":[3,4],\"data_offsets\":[0,24]}}";
++    var file: std.ArrayList(u8) = .empty;
++    defer file.deinit(a);
++    var len: [8]u8 = undefined;
++    std.mem.writeInt(u64, &len, json.len, .little);
++    try file.appendSlice(a, &len);
++    try file.appendSlice(a, json);
++    try file.appendSlice(a, &body);
++    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = file.items });
++    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
++    defer a.free(dir);
++    var sh = try Shards.open(a, io, dir);
++    defer sh.close(io);
++    // whole: `name|torch.bfloat16`
++    var whole: [24]u8 = undefined;
++    try read(&sh, "e.wkv.weight|torch.bfloat16", &whole);
++    for (want, 0..) |w, i| try std.testing.expectEqual(w, std.mem.readInt(u16, whole[2 * i ..][0..2], .little));
++    // split: output columns 1..3 (matrix rows), input rows 2..4 (matrix columns), a [2, 2] BF16 block
++    const d = try describe(&sh, "e.wkv|(1, 3)|(2, 4)|w");
++    try std.testing.expect(d.dtype == .bf16 and d.rank == 2 and d.shape[0] == 2 and d.shape[1] == 2 and d.bytes == 8);
++    var part: [8]u8 = undefined;
++    try read(&sh, "e.wkv|(1, 3)|(2, 4)|w", &part);
++    for ([4]u16{ want[6], want[7], want[10], want[11] }, 0..) |w, i| try std.testing.expectEqual(w, std.mem.readInt(u16, part[2 * i ..][0..2], .little));
++    try std.testing.expectError(error.BadSize, read(&sh, "e.wkv|(1, 3)|(2, 4)|w", part[0..4]));
++}
+diff --git a/zig/src/families/dsv41/plan.zig b/zig/src/families/dsv41/plan.zig
+index ab8966f..da55f8c 100644
+--- a/zig/src/families/dsv41/plan.zig
++++ b/zig/src/families/dsv41/plan.zig
+@@ -130,6 +130,7 @@ pub fn plainKey(buf: []u8, tensor: []const u8, dtype: ?DType) ![]const u8 {
+     const t = if (dtype) |d| switch (d) {
+         .f32 => "torch.float32",
+         .f16 => "torch.float16",
++        .bf16 => "torch.bfloat16",
+         else => return error.UnsupportedDType,
+     } else "None";
+     return std.fmt.bufPrint(buf, "{s}|{s}", .{ tensor, t });
+@@ -157,24 +158,26 @@ const Builder = struct {
+     }
+ 
+     fn exl3(b: *Builder, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize, k: ?usize, n: ?usize) !void {
+-        // A mixed pack's float linear: the checkpoint holds one BF16 `.weight` [n, k] where an EXL3 pack holds
+-        // trellis/suh/svh. Only whole, replicated linears are taken this way; a split linear keeps its parts.
+-        if (b.shards) |sh| if (cols == null and rows == null) {
++        // A mixed pack's float linear: the checkpoint holds one float `.weight` [n, k] where an EXL3 pack holds
++        // trellis/suh/svh. EAQ v1.1 stores whole, replicated BF16 linears (kept as they are, `name|None`); the 1214
++        // v3 pack stores F16 ones, whole (`name|torch.bfloat16`) and split (Engram wkv: `prefix|cols|rows|w`, the
++        // rank's [cols, rows] block), both rounded to BF16 for the cuBLAS BF16 linear the engine runs them on.
++        if (b.shards) |sh| {
+             var pb: [256]u8 = undefined;
+             const name = try std.fmt.bufPrint(&pb, "{s}.weight", .{prefix});
+-            if (sh.get(name)) |t| {
+-                if (t.rank == 2 and t.dtype == .bf16) {
+-                    var kb: [256]u8 = undefined;
+-                    try b.out.append(b.a, .{
+-                        .key = try b.a.dupe(u8, try plainKey(&kb, name, null)),
+-                        .plain = true,
+-                        .n = t.shape[0],
+-                        .k = t.shape[1],
+-                    });
+-                    return;
+-                }
+-            }
+-        };
++            if (sh.get(name)) |t| if (t.rank == 2 and (t.dtype == .bf16 or t.dtype == .f16)) {
++                var kb: [256]u8 = undefined;
++                const whole = cols == null and rows == null;
++                const key = if (whole) try plainKey(&kb, name, if (t.dtype == .f16) .bf16 else null) else try partKey(&kb, prefix, cols, rows, "w");
++                try b.out.append(b.a, .{
++                    .key = try b.a.dupe(u8, key),
++                    .plain = true,
++                    .n = if (cols) |c| c[1] - c[0] else t.shape[0],
++                    .k = if (rows) |r| r[1] - r[0] else t.shape[1],
++                });
++                return;
++            };
++        }
+         const k16: ?usize = if (rows) |r| (r[1] - r[0]) / 16 else if (k) |x| x / 16 else null;
+         const n16: ?usize = if (cols) |c| (c[1] - c[0]) / 16 else if (n) |x| x / 16 else null;
+         for ([_][]const u8{ "tr", "suh", "svh" }) |part| {
+@@ -185,6 +188,12 @@ const Builder = struct {
+         }
+     }
+ 
++    /// `first`, or `second` when the checkpoint has only that (the 1214 pack's markov_w1 / markov_w2 names).
++    fn either(b: *Builder, first: []const u8, second: []const u8) []const u8 {
++        if (b.shards) |sh| if (sh.get(first) == null and sh.get(second) != null) return second;
++        return first;
++    }
++
+     fn fmt(b: *Builder, comptime f: []const u8, args: anytype) ![]const u8 {
+         return std.fmt.allocPrint(b.a, f, args);
+     }
+@@ -265,8 +274,8 @@ pub fn wantsShards(a: std.mem.Allocator, c: Config, s: Split, dspark: bool, shar
+         try b.exl3("mtp.0.main_proj", null, null, c.dspark_taps.len * c.hidden, c.hidden);
+         try b.plain("mtp.0.main_norm.weight", null);
+         try b.plain(try b.fmt("{s}.norm.weight", .{last}), null);
+-        try b.plain(try b.fmt("{s}.markov_head.embed.weight", .{last}), null);
+-        try b.plain(try b.fmt("{s}.markov_head.head.weight", .{last}), null);
++        try b.plain(b.either(try b.fmt("{s}.markov_head.embed.weight", .{last}), try b.fmt("{s}.markov_head.markov_w1.weight", .{last})), null);
++        try b.plain(b.either(try b.fmt("{s}.markov_head.head.weight", .{last}), try b.fmt("{s}.markov_head.markov_w2.weight", .{last})), null);
+         try b.plain(try b.fmt("{s}.confidence_head.proj.weight", .{last}), null);
+     }
+     return b.out.items;
